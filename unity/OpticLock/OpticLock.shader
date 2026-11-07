@@ -91,6 +91,37 @@ Shader "Hidden/FuckTheseOptics/OpticLock"
             o.uvc = v.uv * 10.0 - 4.5;
             return o;
         }
+
+        Texture2D<float4> _FtoReticleBase;
+        Texture2D<float4> _FtoReticleCover;
+
+        struct ReticleV2f { float4 pos : SV_POSITION; float3 clip : TEXCOORD0; };
+
+        // OutputOptic's lens transform (as EdgeMask), plus the clip position in Unity's convention (y up) for the viewport uv:
+        // NonJitteredProj is GL.GetGPUProjectionMatrix(.., true), which flips y where uv starts at the top.
+        ReticleV2f ReticleVert(LensVertex v)
+        {
+            ReticleV2f o;
+            o.pos = mul(NonJitteredProj, mul(UNITY_MATRIX_V, LensWorld(v.vertex)));
+            #if UNITY_UV_STARTS_AT_TOP
+            o.clip = float3(o.pos.x, -o.pos.y, o.pos.w);
+            #else
+            o.clip = o.pos.xyw;
+            #endif
+            o.pos.z = o.pos.w * 0.5;
+            return o;
+        }
+
+        // Base and cover at this pixel; returns the lens fade (0 outside the RT square). Skipped with the composite.
+        float ReticleSample(ReticleV2f i, out float3 a, out float3 b)
+        {
+            clip(_FtoOpticParams.z);
+            float2 s = (i.clip.xy / i.clip.z * 0.5 + 0.5) * _FtoOpticFrame.zw;
+            float2 r = (s - _FtoOpticS0.zw) / _FtoOpticParams.x;
+            a = _FtoReticleBase.SampleLevel(sampler_linear_clamp, r, 0).rgb;
+            b = _FtoReticleCover.SampleLevel(sampler_linear_clamp, r, 0).rgb;
+            return all(r >= 0.0) && all(r <= 1.0) ? saturate(_FtoOpticParams.z) : 0.0;
+        }
         ENDCG
 
         // Main camera, AfterForwardAlpha, drawn with the lens renderer after the native lens passes 0 and 1 re-established
@@ -361,6 +392,59 @@ Shader "Hidden/FuckTheseOptics/OpticLock"
             float4 frag(FullscreenV2f i) : SV_Target
             {
                 return _FtoCaptureSrc.Load(int3(int2(i.pos.xy), 0));
+            }
+            ENDCG
+        }
+
+        // OutputOptic (output resolution, after the upscaler), drawn between the native lens passes 1 and EdgeMask inside the lens
+        // stencil, so the soft edge and the window multiply darken the reticle as natively, where it was part of the image. The
+        // reticle mesh was drawn in the optic camera, with the locked unjittered projection, twice into a multisampled target that
+        // covers the optic RT square, cleared black (base A) and white (cover B). Any fixed-function blend that does not read
+        // destination alpha gives dst * k + m per channel with m = A and k = B - A, so ReticleScale multiplies by k and ReticleAdd
+        // adds m, both weighted by the lens fade like the native image. The pixel's unjittered internal position s maps to RT
+        // coordinate (s - Og) / n, the same lattice the composite placed the optic image on.
+        Pass
+        {
+            Name "ReticleScale"
+            ZTest Always
+            ZWrite Off
+            Blend DstColor Zero
+            ColorMask RGB
+            Stencil { Ref 1 ReadMask 1 Comp Equal Pass Keep Fail Keep ZFail Keep }
+
+            CGPROGRAM
+            #pragma target 4.5
+            #pragma vertex ReticleVert
+            #pragma fragment frag
+
+            float4 frag(ReticleV2f i) : SV_Target
+            {
+                float3 a, b;
+                float fade = ReticleSample(i, a, b);
+                return float4(lerp(1.0, max(b - a, 0.0), fade), 1.0);
+            }
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "ReticleAdd"
+            ZTest Always
+            ZWrite Off
+            Blend One One
+            ColorMask RGB
+            Stencil { Ref 1 ReadMask 1 Comp Equal Pass Keep Fail Keep ZFail Keep }
+
+            CGPROGRAM
+            #pragma target 4.5
+            #pragma vertex ReticleVert
+            #pragma fragment frag
+
+            float4 frag(ReticleV2f i) : SV_Target
+            {
+                float3 a, b;
+                float fade = ReticleSample(i, a, b);
+                return float4(a * fade, 0.0);
             }
             ENDCG
         }

@@ -56,6 +56,16 @@ internal sealed class OpticLockIntegration : IDisposable
     private static readonly int BlendGrassMvId = Shader.PropertyToID("_BlendGrassMv");
     private static readonly int EdgeId = Shader.PropertyToID("_FtoOpticEdge");
     private static readonly int WorldSpaceCameraPosId = Shader.PropertyToID("_WorldSpaceCameraPos");
+    private static readonly int RetriceScaleId = Shader.PropertyToID("_Scale");
+    private static readonly int RetriceProjectionId = Shader.PropertyToID("_NonJitteredProj");
+    private static readonly int ReticleBaseId = Shader.PropertyToID("_FtoReticleBase");
+    private static readonly int ReticleCoverId = Shader.PropertyToID("_FtoReticleCover");
+
+    // Reticle targets are 8-bit linear: every ScopeReticle in this build (13, all Custom/Crossfair) outputs UNorm8 vertex colour times
+    // _Color (1, 1, 1, 1), never above 1 (bundle scan 2026-11-07, docs/design.md item 15). 4x MSAA keeps strokes of 0.25 px and wider
+    // continuous (sample rows 0.25 px apart); the multisampled target (4 bytes per sample) stays 4x up to 2048, else 2x.
+    private const RenderTextureFormat ReticleFormat = RenderTextureFormat.ARGB32;
+    private const long ReticleSampleBudget = 64L << 20;
 
     // Why the feature is off (start-up failure or latched runtime failure), for the report. Survives Dispose.
     private static string _failure;
@@ -69,8 +79,14 @@ internal sealed class OpticLockIntegration : IDisposable
     private int _depthMaskPass;
     private int _copyPass;
     private int _motionPass;
+    private int _reticleScalePass;
+    private int _reticleAddPass;
     private AccessTools.FieldRef<SSAA, SSAAPropagator> _propagatorOf;
     private AccessTools.FieldRef<SSAAPropagator, Renderer> _lensOf;
+    private AccessTools.FieldRef<OpticRetrice, CommandBuffer> _retriceCommandsOf;
+    private AccessTools.FieldRef<OpticRetrice, Camera> _retriceCameraOf;
+    private AccessTools.FieldRef<OpticRetrice, Material> _retriceMaterialOf;
+    private AccessTools.FieldRef<OpticRetrice, float> _retriceScaleOf;
     private bool _ready;
     private bool _failed;
     private int _rejectedLens;
@@ -132,6 +148,16 @@ internal sealed class OpticLockIntegration : IDisposable
     private bool _captureInstalled;
     private RenderTexture _opticMotion;
     private CommandBuffer _captureCommands;
+
+    // Supersampled reticle (RecordReticle): one multisampled target drawn twice and resolved into base (cleared black) and
+    // cover (cleared white), all covering the optic RT square at reticleSize. At that size a null samples target means no MSAA.
+    // reticleFrame: frame the reticle was last recorded for (-1: not recorded, the native draw stays in the optic RT).
+    private OpticRetrice _retrice;
+    private RenderTexture _reticleSamples;
+    private RenderTexture _reticleBase;
+    private RenderTexture _reticleCover;
+    private int _reticleSize;
+    private int _reticleFrame = -1;
 
     // Pixel jitter of the last locked optic render; the disc centre sJ = s0 + jitter follows the jittered content.
     private Vector2 _jitter;
@@ -199,8 +225,11 @@ internal sealed class OpticLockIntegration : IDisposable
             _depthMaskPass = _material.FindPass("DepthMask");
             _copyPass = _material.FindPass("Copy");
             _motionPass = _material.FindPass("Motion");
+            _reticleScalePass = _material.FindPass("ReticleScale");
+            _reticleAddPass = _material.FindPass("ReticleAdd");
             int calibratePass = _material.FindPass("Calibrate");
-            if (_compositePass < 0 || _edgeMaskPass < 0 || _depthMaskPass < 0 || calibratePass < 0 || _copyPass < 0 || _motionPass < 0)
+            if (_compositePass < 0 || _edgeMaskPass < 0 || _depthMaskPass < 0 || calibratePass < 0 || _copyPass < 0 || _motionPass < 0 ||
+                _reticleScalePass < 0 || _reticleAddPass < 0)
             {
                 throw new MissingMemberException("Optic Lock shader passes; rebuild assets/" + OpticLockBundle.FileName + " with scripts/Build-Assets.ps1");
             }
@@ -208,6 +237,10 @@ internal sealed class OpticLockIntegration : IDisposable
             _calibration = new LensCalibration(_material, calibratePass);
             _propagatorOf = AccessTools.FieldRefAccess<SSAA, SSAAPropagator>("_prop");
             _lensOf = AccessTools.FieldRefAccess<SSAAPropagator, Renderer>("_opticLensRenderer");
+            _retriceCommandsOf = AccessTools.FieldRefAccess<OpticRetrice, CommandBuffer>("_commandBuffer");
+            _retriceCameraOf = AccessTools.FieldRefAccess<OpticRetrice, Camera>("_camera");
+            _retriceMaterialOf = AccessTools.FieldRefAccess<OpticRetrice, Material>("_material");
+            _retriceScaleOf = AccessTools.FieldRefAccess<OpticRetrice, float>("_scale");
             var onPreCull = AccessTools.DeclaredMethod(typeof(PostProcessLayer), "OnPreCull", Type.EmptyTypes);
             if (onPreCull == null || onPreCull.IsStatic || onPreCull.ReturnType != typeof(void))
             {
@@ -226,12 +259,15 @@ internal sealed class OpticLockIntegration : IDisposable
             var clearMotion = AccessTools.DeclaredMethod(typeof(GPUInstancer.GPUInstancerManager),
                 nameof(GPUInstancer.GPUInstancerManager.ClearMotionVectorData), Type.EmptyTypes);
             if (clearMotion == null) throw new MissingMethodException("GPUInstancer.GPUInstancerManager.ClearMotionVectorData()");
+            var retricePreCull = AccessTools.DeclaredMethod(typeof(OpticRetrice), nameof(OpticRetrice.OnPreCull), Type.EmptyTypes);
+            if (retricePreCull == null) throw new MissingMethodException("EFT.CameraControl.OpticRetrice.OnPreCull()");
             _harmony = new Harmony(_harmonyId);
             _harmony.Patch(onPreCull, postfix: new HarmonyMethod(typeof(OpticLockHooks), nameof(OpticLockHooks.AfterPreCull)));
             var lensDraw = new HarmonyMethod(typeof(OpticLockHooks), nameof(OpticLockHooks.ReplaceLensDraw));
             _harmony.Patch(fill, transpiler: lensDraw);
             _harmony.Patch(render, transpiler: lensDraw);
             _harmony.Patch(clearMotion, transpiler: new HarmonyMethod(typeof(OpticLockHooks), nameof(OpticLockHooks.ReplaceGrassVp)));
+            _harmony.Patch(retricePreCull, postfix: new HarmonyMethod(typeof(OpticLockHooks), nameof(OpticLockHooks.AfterRetricePreCull)));
             Instance = this;
             _ready = true;
         }
@@ -288,6 +324,98 @@ internal sealed class OpticLockIntegration : IDisposable
 
     internal bool OutputOpticLocked(Renderer renderer) => _active && ReferenceEquals(renderer, _lens);
 
+    // Postfix of OpticRetrice.OnPreCull, and again right after this feature locks the optic projection (docs/design.md, Optic Lock
+    // item 15): their order on the optic camera is not fixed, and the reticle must use this frame's locked projection. The native
+    // reticle mesh is drawn into the optic RT without anti-aliasing; natively the optic TAA resolve and the bilinear magnification
+    // hid that, and the optic image never passed through the main upscaler. Locked, the RT goes through TAA/DLSS/FSR, which cannot
+    // reconstruct an unjittered sub-pixel line, so first focal plane reticles at low zoom broke up. The "Retrice Buffer" is
+    // therefore re-recorded: the same draw (same _Scale, same _NonJitteredProj, same material) no longer touches the optic RT but
+    // goes twice into a multisampled target that covers the same RT square at about output resolution, cleared black (A) and white
+    // (B). OutputOptic composites it after the upscaler as dst * (B - A) + A (DrawOutputLens), exact per channel for any
+    // fixed-function blend that does not read destination alpha (opaque, alpha, additive, multiply), with coverage-weighted edges.
+    internal void RecordReticle(OpticRetrice retrice)
+    {
+        if (!_active || !ReferenceEquals(_retriceCameraOf(retrice), _optic)) return;
+        _retrice = retrice;
+        var renderer = retrice.Renderer;
+        var commands = _retriceCommandsOf(retrice);
+        if (!retrice.CanUpdate || renderer == null || commands == null || _optic.pixelWidth != _size || _optic.pixelHeight != _size ||
+            !EnsureReticleTargets(ReticleTargetSize()))
+        {
+            _reticleFrame = -1;
+            return;
+        }
+
+        var material = _retriceMaterialOf(retrice);
+        commands.Clear();
+        commands.SetGlobalFloat(RetriceScaleId, _retriceScaleOf(retrice));
+        commands.SetGlobalMatrix(RetriceProjectionId, GL.GetGPUProjectionMatrix(_optic.nonJitteredProjectionMatrix, true));
+        DrawReticleSamples(commands, renderer, material, Color.clear, _reticleBase);
+        DrawReticleSamples(commands, renderer, material, Color.white, _reticleCover);
+        commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
+        _reticleFrame = Time.frameCount;
+    }
+
+    // OutputOptic composites the reticle only when it was recorded for the optic render the image comes from.
+    private bool ReticleLive => _reticleFrame >= 0 && _reticleFrame == _opticFrame;
+
+    private void DrawReticleSamples(CommandBuffer commands, Renderer renderer, Material material, Color clear, RenderTexture resolved)
+    {
+        // The RenderTexture overload: with (colour, BuiltinRenderTextureType.None) a multisampled colour target is rejected inside a
+        // camera command buffer and the draw lands in the camera target with this target's viewport (Editor repro 2026-11-07).
+        commands.SetRenderTarget(_reticleSamples);
+        commands.ClearRenderTarget(false, true, clear);
+        commands.DrawRenderer(renderer, material, 0, 0);
+        commands.ResolveAntiAliasedSurface(_reticleSamples, resolved);
+    }
+
+    // The RT square at output resolution: the upscale factor is output (screen) over internal (main camera) pixels. Only the
+    // sharpness depends on it; the composite maps by viewport uv.
+    private int ReticleTargetSize()
+    {
+        float scale = Math.Max(1f, Screen.width / (float)Math.Max(1, _main.pixelWidth));
+        return Math.Min(OpticLockMath.MaxSize, (int)Math.Ceiling(_size * scale));
+    }
+
+    // Allocates only when the size changed. False: no multisampling at this size, the native reticle draw stays in the optic RT.
+    private bool EnsureReticleTargets(int size)
+    {
+        if (_reticleSize == size) return _reticleSamples != null;
+        ReleaseReticleTargets();
+        _reticleSize = size;
+        int samples = ReticleSamples(size);
+        if (samples < 2) return false;
+        _reticleBase = NewTarget("reticle base", ReticleFormat, size, FilterMode.Bilinear);
+        _reticleCover = NewTarget("reticle cover", ReticleFormat, size, FilterMode.Bilinear);
+        _reticleSamples = NewTarget("reticle samples", ReticleFormat, size, FilterMode.Point, samples);
+        _material.SetTexture(ReticleBaseId, _reticleBase);
+        _material.SetTexture(ReticleCoverId, _reticleCover);
+        return true;
+    }
+
+    private static int ReticleSamples(int size)
+    {
+        int samples = 4;
+        while (samples > 2 && (long)size * size * 4 * samples > ReticleSampleBudget) samples >>= 1;
+        var descriptor = new RenderTextureDescriptor(size, size, ReticleFormat, 0) { msaaSamples = samples };
+        return SystemInfo.GetRenderTextureSupportedMSAASampleCount(descriptor);
+    }
+
+    private void ReleaseReticleTargets()
+    {
+        if (_material != null)
+        {
+            _material.SetTexture(ReticleBaseId, null);
+            _material.SetTexture(ReticleCoverId, null);
+        }
+
+        Drop(ref _reticleSamples);
+        Drop(ref _reticleBase);
+        Drop(ref _reticleCover);
+        _reticleSize = 0;
+        _reticleFrame = -1;
+    }
+
     internal bool TryGetCaptureState(out OpticLockCaptureState state)
     {
         state = default;
@@ -337,6 +465,12 @@ internal sealed class OpticLockIntegration : IDisposable
         }
         DrawLensPass(commands, renderer, precise, in model, material, 0, block);
         DrawLensPass(commands, renderer, precise, in model, material, 1, block);
+        if (ReticleLive)
+        {
+            DrawLensPass(commands, renderer, precise, in model, _material, _reticleScalePass, block);
+            DrawLensPass(commands, renderer, precise, in model, _material, _reticleAddPass, block);
+        }
+
         DrawLensPass(commands, renderer, precise, in model, _material, _edgeMaskPass, block);
         DrawLensPass(commands, renderer, precise, in model, material, 3, block);
         DrawLensPass(commands, renderer, precise, in model, material, 4, block);
@@ -766,6 +900,7 @@ internal sealed class OpticLockIntegration : IDisposable
         _jitter = OpticLockMath.JitterPixels(d02, d12, _size);
         var locked = OpticLockMath.LockedProjection(native, geometry.J, geometry.S0, ogx, ogy, _size);
         _optic.nonJitteredProjectionMatrix = locked;
+        if (_retrice != null) RecordReticle(_retrice);
         grassVp = GL.GetGPUProjectionMatrix(locked, true) * _optic.worldToCameraMatrix;
         int frame = Time.frameCount;
         bool continuous = _lastLockedGrassValid && frame - _lastLockedGrassFrame == 1;
@@ -949,18 +1084,19 @@ internal sealed class OpticLockIntegration : IDisposable
     private void CreateTargets()
     {
         ReleaseTargets();
-        _opticMotion = NewTarget("motion", RenderTextureFormat.RGHalf);
+        _opticMotion = NewTarget("motion", RenderTextureFormat.RGHalf, _size, FilterMode.Point);
         _material.SetTexture(MotionTexId, _opticMotion);
     }
 
-    private RenderTexture NewTarget(string name, RenderTextureFormat format)
+    private RenderTexture NewTarget(string name, RenderTextureFormat format, int size, FilterMode filter, int samples = 1)
     {
-        var target = new RenderTexture(_size, _size, 0, format, RenderTextureReadWrite.Linear)
+        var target = new RenderTexture(size, size, 0, format, RenderTextureReadWrite.Linear)
         {
             name = "FTO Optic Lock " + name,
-            filterMode = FilterMode.Point,
+            filterMode = filter,
             wrapMode = TextureWrapMode.Clamp,
-            hideFlags = HideFlags.HideAndDontSave
+            hideFlags = HideFlags.HideAndDontSave,
+            antiAliasing = samples
         };
         if (!target.Create())
         {
@@ -1109,6 +1245,7 @@ internal sealed class OpticLockIntegration : IDisposable
         _captureCommands?.Release();
         _captureCommands = null;
         ReleaseTargets();
+        ReleaseReticleTargets();
         ReleaseEdgeBuffers();
         _nativeMask = null;
         _temporal = false;
@@ -1121,6 +1258,7 @@ internal sealed class OpticLockIntegration : IDisposable
         _lens = null;
         _lensTransform = null;
         _lensMesh = null;
+        _retrice = null;
         _mainPrecise = false;
         _lensMaterial = null;
         _maskTexture = null;

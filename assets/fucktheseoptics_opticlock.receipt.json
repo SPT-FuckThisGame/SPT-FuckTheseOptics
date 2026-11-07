@@ -4,9 +4,9 @@
     "buildTarget":  "StandaloneWindows64",
     "graphicsApi":  "Direct3D11",
     "shaderSource":  "unity/OpticLock/OpticLock.shader",
-    "shaderSha256":  "5DCACC48B2B368EB289E147CB557A3F5C97011321C252D0041DE1248A68B5CA7",
-    "bundleSha256":  "405E86DF8F79928DBF9E8974B8747F2F91D5151864D27E7D6B11B3A4B1F0E099",
-    "bundleBytes":  21710,
+    "shaderSha256":  "29A1C2C5873F991FB35FEAD25ED041BFA5ACDB96E3BC3F74CE24F856BDA2704F",
+    "bundleSha256":  "A05BD535476DD1B481D88CC768C8A8B9BC01FA1D0F6BA131228DE70977B1CBD5",
+    "bundleBytes":  22397,
     "passes":  [
                    "Composite",
                    "EdgeMask",

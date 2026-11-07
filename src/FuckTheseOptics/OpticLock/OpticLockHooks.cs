@@ -21,6 +21,21 @@ internal static class OpticLockHooks
         feature?.OnPreCull(__instance);
     }
 
+    // Postfix on OpticRetrice.OnPreCull: it has just recorded its "Retrice Buffer" reticle draw for this frame.
+    internal static void AfterRetricePreCull(EFT.CameraControl.OpticRetrice __instance)
+    {
+        var feature = OpticLockIntegration.Instance;
+        if (feature == null) return;
+        try
+        {
+            feature.RecordReticle(__instance);
+        }
+        catch (Exception error)
+        {
+            feature.Fail(error);
+        }
+    }
+
     // Replaces the single CommandBuffer.DrawRenderer(Renderer, Material) whose material argument is
     // _opticLensMaterial in SSAAPropagator.FillCommandBuffer / OnRenderImage (the OutputOptic lens draw).
     internal static IEnumerable<CodeInstruction> ReplaceLensDraw(IEnumerable<CodeInstruction> instructions)

@@ -12,7 +12,7 @@ public static class OpticLockBuild
     private const string ShaderAsset = "Assets/OpticLock.shader";
 
     // Every pass the plugin looks up by name (OpticLockIntegration, TemporalCapture). A missing one fails the build.
-    private static readonly string[] Passes = { "Composite", "EdgeMask", "DepthMask", "Calibrate", "Copy", "Motion", "CaptureCopy" };
+    private static readonly string[] Passes = { "Composite", "EdgeMask", "DepthMask", "Calibrate", "Copy", "Motion", "CaptureCopy", "ReticleScale", "ReticleAdd" };
 
     public static void Run()
     {

@@ -17,10 +17,13 @@ namespace FuckTheseOptics;
 // distinct Harmony ids.
 [BepInDependency("com.SPT.core")]
 [BepInDependency(Plugin.FikaHeadlessGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(Plugin.PerformanceScopeGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
 public sealed class Plugin : BaseUnityPlugin
 {
     internal const string FikaHeadlessGuid = "com.fika.headless";
+    // PerformanceScope rewrites every OpticCameraManager.SetResolution call, which breaks pixel-locked optics (F12 warning in Settings).
+    internal const string PerformanceScopeGuid = "com.pj568.performancescope";
     internal const string OpticLockHarmonyId = PluginInfo.Guid + ".opticlock";
     internal const string TemporalCaptureHarmonyId = PluginInfo.Guid + ".temporalcapture";
     private const string PrecisePoseHarmonyId = PluginInfo.Guid + ".preciseposemath";

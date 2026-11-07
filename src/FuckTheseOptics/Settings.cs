@@ -1,4 +1,5 @@
 using System;
+using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using FuckTheseOptics.Diagnostics;
 using FuckTheseOptics.OpticLock;
@@ -33,6 +34,12 @@ internal static class Settings
     internal static ConfigEntry<KeyboardShortcut> ReportKey;
     internal static ConfigEntry<KeyboardShortcut> TemporalKey;
 
+    private const string PerformanceScopeText =
+        "It forces its own scope render resolution on every resize, so pixel-locked optics show an offset or sky-coloured scope picture. Remove PerformanceScope, or turn off Pixel-locked optic rendering below.";
+    private const string PerformanceScopeLabel = "<color=#ff8a65><b>PerformanceScope detected.</b></color> " + PerformanceScopeText;
+
+    private static GUIStyle _warningStyle;
+
     // ConfigurationManager lists categories in bind order and sorts settings by descending Order,
     // so bind categories in display order and give the first setting in a category the highest Order.
     internal static void Bind(ConfigFile config)
@@ -49,6 +56,10 @@ internal static class Settings
             Describe(PrecisePoseCategory, "Precise pose math", 100,
                 "On by default. For the local first-person player only, computes the weapon root pose (PWA.ApplyComplexRotation, wall pullback, PlayerBones.ShiftWeaponRoot) and the ADS camera target (PWA.CalculateCameraPosition) from local transform values instead of float world positions, which removes the one-ulp snaps of Weapon_root_anim and the camera far from the world origin (visible as scope and gun jumps at about 600 m). The result is the same pose up to rounding. Details and the per-patch counters are in the report (section \"Precise pose math\"). Applies live; turning it off restores vanilla behaviour from the next call. A failure disables it until the game restarts. Skipped on Fika headless."));
 
+        // Shown only while PerformanceScope is loaded; the soft dependency in Plugin makes it register before this bind.
+        config.Bind("OpticLock", "PerformanceScopeWarning", "",
+            Describe(OpticLockCategory, "PerformanceScope conflict", 110, "PerformanceScope detected. " + PerformanceScopeText,
+                drawer: DrawPerformanceScopeWarning, browsable: PerformanceScopeLoaded()));
         OpticLockEnabled = config.Bind("OpticLock", "Enabled", true,
             Describe(OpticLockCategory, "Pixel-locked optic rendering", 100,
                 "On by default. While an ordinary magnified scope is active, the optic camera renders into a render target whose pixels coincide 1:1 with the main camera's internal pixel grid over the eyepiece disc. The main pass composites that image 1:1 before TAA/DLSS (without the lens' soft dark edge, which is applied after the upscaler as natively), and the native post-upscaler paste of the old lens image is skipped. With temporal anti-aliasing (TAA, DLSS, FSR) it also supplies the scope region's motion to the upscaler and drops the optic camera's own TAA resolve. Night-vision and thermal scopes, collimators and sights without the CW FX/OpticSight lens keep the native path. Needs the shader bundle fucktheseoptics_opticlock next to the plugin DLL; D3D11 and the pinned EFT build only. The live state is in the report (section \"Pixel-locked optics\"). Applies live; turning it off restores the native optic. A failure disables it until the game restarts. Skipped on Fika headless."));
@@ -97,6 +108,15 @@ internal static class Settings
                 new AcceptableValueRange<int>(30, 2000), advanced: true));
     }
 
+    private static bool PerformanceScopeLoaded() =>
+        Chainloader.PluginInfos.TryGetValue(Plugin.PerformanceScopeGuid, out var info) && info.Instance != null;
+
+    private static void DrawPerformanceScopeWarning(ConfigEntryBase entry)
+    {
+        _warningStyle ??= new GUIStyle(GUI.skin.label) { richText = true, wordWrap = true };
+        GUILayout.Label(PerformanceScopeLabel, _warningStyle);
+    }
+
     private static void DrawReportButton(ConfigEntryBase entry)
     {
         if (GUILayout.Button("Write report now", GUILayout.ExpandWidth(true)))
@@ -114,7 +134,7 @@ internal static class Settings
     }
 
     private static ConfigDescription Describe(string category, string displayName, int order, string description,
-        AcceptableValueBase range = null, bool advanced = false, Action<ConfigEntryBase> drawer = null)
+        AcceptableValueBase range = null, bool advanced = false, Action<ConfigEntryBase> drawer = null, bool browsable = true)
     {
         return new ConfigDescription(description, range, new ConfigurationManagerAttributes
         {
@@ -125,7 +145,8 @@ internal static class Settings
             IsAdvanced = advanced,
             CustomDrawer = drawer,
             HideDefaultButton = drawer != null,
-            HideSettingName = drawer != null
+            HideSettingName = drawer != null,
+            Browsable = browsable
         });
     }
 }

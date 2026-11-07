@@ -13,6 +13,7 @@ The three features are on by default (since 0.3.0); a config file written by 0.2
 | `2. Precise pose math` / Precise pose math (`PrecisePose / Enabled`) | on | Computes the weapon root pose and the ADS camera target in a local frame instead of through float world positions. Live. |
 | `3. Pixel-locked optics` / Pixel-locked optic rendering (`OpticLock / Enabled`) | on | Renders ordinary magnified scopes pixel-locked to the main pixel grid through the main TAA/DLSS/FSR. Live. |
 | Edge inset (`OpticLock / EdgeInset`, advanced) | 2 | Pulls the dark eyepiece edge inward, in px (0 to 8); 0 is the native edge. Live. |
+| PerformanceScope conflict (`OpticLock / PerformanceScopeWarning`) | - | Shown only while [PerformanceScope](https://github.com/PJ-568/spt-performance-scope) is installed: that mod forces its own scope render resolution, which breaks pixel-locked optics (offset or sky-coloured scope picture). Remove it or turn pixel-locked optics off. |
 | `9. Debug` (advanced) | off | Debug logging (+ hotkey), render probe (`Debug / ProbeRender`), Write report button and hotkey. Hotkeys are unbound by default. |
 | `9. Debug` (advanced) | off | Pixel-locked optic debug view (`Debug / OpticLockView`: Off, Tint, Motion). Temporal capture (`Debug / TemporalCapture` button, `Debug / TemporalCaptureKey` hotkey, unbound by default), mode (`Debug / TemporalCaptureMode`: Full or PoseOnly), frames (`Debug / TemporalCaptureFrames` 2..16, default 4; `Debug / TemporalCapturePoseFrames` 30..2000, default 600). |
 

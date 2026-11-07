@@ -1,0 +1,19 @@
+{
+    "bundle":  "fucktheseoptics_opticlock",
+    "unityVersion":  "2022.3.43f1",
+    "buildTarget":  "StandaloneWindows64",
+    "graphicsApi":  "Direct3D11",
+    "shaderSource":  "unity/OpticLock/OpticLock.shader",
+    "shaderSha256":  "5DCACC48B2B368EB289E147CB557A3F5C97011321C252D0041DE1248A68B5CA7",
+    "bundleSha256":  "405E86DF8F79928DBF9E8974B8747F2F91D5151864D27E7D6B11B3A4B1F0E099",
+    "bundleBytes":  21710,
+    "passes":  [
+                   "Composite",
+                   "EdgeMask",
+                   "DepthMask",
+                   "Calibrate",
+                   "Copy",
+                   "Motion",
+                   "CaptureCopy"
+               ]
+}

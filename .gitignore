@@ -1,0 +1,17 @@
+bin/
+obj/
+artifacts/
+.vs/
+.idea/
+.vscode/
+*.user
+*.log
+.claude/
+.codex/
+.agents/
+.omp/
+Library/
+Temp/
+Logs/
+UserSettings/
+.kata.local.toml

@@ -1,0 +1,19 @@
+<Solution>
+  <Project Path="src/FuckTheseOptics/FuckTheseOptics.csproj" />
+  <Folder Name="/scripts/">
+    <File Path="scripts/Build.ps1" />
+    <File Path="scripts/Build-Assets.ps1" />
+    <File Path="scripts/Analyze-TemporalCapture.py" />
+    <File Path="scripts/Invoke-Bridge.ps1" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path="README.md" />
+    <File Path="AGENTS.md" />
+    <File Path="LICENSE" />
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Build.targets" />
+    <File Path=".editorconfig" />
+    <File Path=".gitignore" />
+    <File Path=".gitattributes" />
+  </Folder>
+</Solution>

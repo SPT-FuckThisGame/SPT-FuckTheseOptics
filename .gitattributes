@@ -1,0 +1,6 @@
+* text=auto
+*.ps1 text eol=crlf
+*.dll binary
+*.bundle binary
+*.png binary
+assets/fucktheseoptics_opticlock binary

@@ -21,6 +21,11 @@ The three features are on by default (since 0.3.0); a config file written by 0.2
 
 Client-local: each client fixes its own viewmodel. On a Fika headless client (`com.fika.headless`) no feature starts (there is no first-person viewmodel) and one line is logged. Works together with SPT-FuckThesePhysics' viewmodel interpolation; neither mod depends on the other.
 
+## Compatibility
+
+- Stance-Overhaul (Realism) / Fontaine's FOV Fix: supported since 0.3.5. Earlier versions handed Stance-Overhaul positions it misreads, which could throw the camera or the gun off while aiming or firing. With Stance-Overhaul's "Alternative Aiming System" on, that mod moves the weapon from float world positions itself, so small scope jumps far from the map origin can partly return.
+- PerformanceScope: breaks pixel-locked optics, see the settings table.
+
 ## Data locations
 
 - Shipped files: `BepInEx/plugins/FuckTheseOptics/` (`FuckTheseOptics.dll`, `FuckTheseOpticsNative.dll`, `fucktheseoptics_opticlock`, `LICENSE`; never written to at runtime).

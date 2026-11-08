@@ -65,10 +65,19 @@ internal static class PrecisePoseMath
     private static MethodInfo _getPosition, _getRotation, _transformPoint, _inverseTransformPoint, _setPositionAndRotation, _matrixTrs, _rotateAround;
     private static MethodInfo _shiftedPosition, _shiftedTransformPoint, _shiftedSetPose, _shiftedRotateAround, _pointInParent;
     private static AccessTools.FieldRef<PlayerBones, Vector3> _targetLsInAimRef;
+    private static AccessTools.FieldRef<ProceduralWeaponAnimation, Vector3> _temporaryPositionRef;
 
     // Non-null only while a patched method runs for the local first-person player (main thread only).
     private static Transform _shiftFrame;
+    private static ProceduralWeaponAnimation _shiftOwner;
     private static int _activePatch;
+
+    // World view for other mods' patches (see OpenWorldView). Open only between our First and Last prefix (or postfix) of one
+    // inner call, never nested: ApplyAimingAlignment's own bracket closes before its body calls DeferredRotate.
+    private static bool _viewOpen;
+    private static bool _viewHasPivot;
+    private static ProceduralWeaponAnimation _viewOwner;
+    private static Vector3 _viewOrigin, _viewSavedPosition, _viewWrittenPosition, _viewSavedPivot, _viewWrittenPivot;
 
     // ShiftWeaponRoot prefix to postfix hand-over.
     private static bool _shiftPending;
@@ -83,6 +92,7 @@ internal static class PrecisePoseMath
     private static float _maxScopeBoneSq;
     private static int _shiftCalls, _shiftIdentity, _shiftLerped, _shiftFallbacks;
     private static float _maxShiftSq;
+    private static int _worldViews, _foreignWrites;
 
     // One point in double, to compose the local TRS chain without float rounding.
     private struct Point
@@ -98,6 +108,8 @@ internal static class PrecisePoseMath
         // Resolve every target first; any miss means vanilla behaviour (nothing is patched).
         MethodInfo complexRotation = Require(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.ApplyComplexRotation), new[] { typeof(float) });
         MethodInfo aimingAlignment = Require(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.ApplyAimingAlignment), new[] { typeof(float) });
+        MethodInfo deferredRotateCustom = Require(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.DeferredRotateWithCustomOrder), new[] { typeof(Transform), typeof(Vector3), typeof(Vector3) });
+        MethodInfo deferredRotate = Require(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.DeferredRotate), new[] { typeof(Transform), typeof(Vector3), typeof(Vector3) });
         MethodInfo avoidObstacles = Require(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.AvoidObstacles), Type.EmptyTypes);
         MethodInfo cameraPosition = Require(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.CalculateCameraPosition), Type.EmptyTypes);
         MethodInfo shiftWeaponRoot = Require(typeof(PlayerBones), nameof(PlayerBones.ShiftWeaponRoot), new[]
@@ -106,11 +118,8 @@ internal static class PrecisePoseMath
             typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool)
         });
 
-        FieldInfo lsInAim = AccessTools.Field(typeof(PlayerBones), "_targetLSInAimPosition");
-        if (lsInAim == null)
-            throw new MissingFieldException("PlayerBones._targetLSInAimPosition (Vector3) not found");
-        if (lsInAim.FieldType != typeof(Vector3))
-            throw new MissingFieldException("PlayerBones._targetLSInAimPosition is " + lsInAim.FieldType + ", expected " + typeof(Vector3));
+        RequireField(typeof(PlayerBones), "_targetLSInAimPosition", typeof(Vector3));
+        RequireField(typeof(ProceduralWeaponAnimation), "_temporaryPosition", typeof(Vector3));
 
         _getPosition = RequireGetter(typeof(Transform), nameof(Transform.position));
         _getRotation = RequireGetter(typeof(Transform), nameof(Transform.rotation));
@@ -126,9 +135,13 @@ internal static class PrecisePoseMath
         _pointInParent = Require(typeof(PrecisePoseMath), nameof(PointInParent), new[] { typeof(Transform), typeof(Transform) });
 
         _targetLsInAimRef = AccessTools.FieldRefAccess<PlayerBones, Vector3>("_targetLSInAimPosition");
+        _temporaryPositionRef = AccessTools.FieldRefAccess<ProceduralWeaponAnimation, Vector3>("_temporaryPosition");
         _failed = false;
         _failure = null;
         _shiftFrame = null;
+        _shiftOwner = null;
+        _viewOpen = false;
+        _viewOwner = null;
         _shiftPending = false;
         ResetWindow();
 
@@ -138,9 +151,14 @@ internal static class PrecisePoseMath
         {
             instance.Patch(complexRotation,
                 prefix: new HarmonyMethod(typeof(PrecisePoseMath), nameof(ComplexRotationPrefix)),
+                postfix: new HarmonyMethod(typeof(PrecisePoseMath), nameof(ComplexRotationPostfix)) { priority = Priority.First },
                 transpiler: new HarmonyMethod(typeof(PrecisePoseMath), nameof(ComplexRotationTranspiler)),
-                finalizer: leave);
+                finalizer: leave,
+                ilmanipulator: null);
             instance.Patch(aimingAlignment, transpiler: new HarmonyMethod(typeof(PrecisePoseMath), nameof(AimingAlignmentTranspiler)));
+            PatchWorldView(instance, aimingAlignment, nameof(OpenWorldView), nameof(CloseWorldView));
+            PatchWorldView(instance, deferredRotateCustom, nameof(OpenWorldViewWithPivot), nameof(CloseWorldViewWithPivot));
+            PatchWorldView(instance, deferredRotate, nameof(OpenWorldViewWithPivot), nameof(CloseWorldViewWithPivot));
             instance.Patch(avoidObstacles,
                 prefix: new HarmonyMethod(typeof(PrecisePoseMath), nameof(AvoidObstaclesPrefix)),
                 transpiler: new HarmonyMethod(typeof(PrecisePoseMath), nameof(AvoidObstaclesTranspiler)),
@@ -169,6 +187,9 @@ internal static class PrecisePoseMath
         var instance = _harmony;
         _harmony = null;
         _shiftFrame = null;
+        _shiftOwner = null;
+        _viewOpen = false;
+        _viewOwner = null;
         _shiftPending = false;
         if (instance == null) return;
         try { instance.UnpatchSelf(); }
@@ -191,6 +212,28 @@ internal static class PrecisePoseMath
         return method;
     }
 
+    private static void RequireField(Type type, string name, Type fieldType)
+    {
+        FieldInfo field = AccessTools.Field(type, name);
+        if (field == null)
+            throw new MissingFieldException(type.FullName + "." + name + " (" + fieldType.Name + ") not found");
+        if (field.FieldType != fieldType)
+            throw new MissingFieldException(type.FullName + "." + name + " is " + field.FieldType + ", expected " + fieldType);
+    }
+
+    // Brackets `method` so that other mods' prefixes and postfixes see world positions: `open` runs first, `close` last, and a
+    // finalizer closes a bracket that a skipped or throwing patch left open.
+    private static void PatchWorldView(Harmony instance, MethodInfo method, string open, string close)
+    {
+        instance.Patch(method,
+            prefix: new HarmonyMethod(typeof(PrecisePoseMath), open) { priority = Priority.First },
+            postfix: new HarmonyMethod(typeof(PrecisePoseMath), open) { priority = Priority.First },
+            finalizer: new HarmonyMethod(typeof(PrecisePoseMath), nameof(WorldViewFinalizer)));
+        instance.Patch(method,
+            prefix: new HarmonyMethod(typeof(PrecisePoseMath), close) { priority = Priority.Last },
+            postfix: new HarmonyMethod(typeof(PrecisePoseMath), close) { priority = Priority.Last });
+    }
+
     private static void Fail(string where, Exception error)
     {
         if (_failed) return;
@@ -209,6 +252,7 @@ internal static class PrecisePoseMath
         _maxScopeBoneSq = 0f;
         _shiftCalls = _shiftIdentity = _shiftLerped = _shiftFallbacks = 0;
         _maxShiftSq = 0f;
+        _worldViews = _foreignWrites = 0;
     }
 
     // ---- transpilers ------------------------------------------------------------------------------------------------------
@@ -310,7 +354,105 @@ internal static class PrecisePoseMath
     private static Exception LeaveFrame(Exception __exception)
     {
         _shiftFrame = null;
+        _shiftOwner = null;
+        _viewOpen = false;
+        _viewOwner = null;
         return __exception;
+    }
+
+    // Hands _temporaryPosition back in world space before any other mod's postfix on ApplyComplexRotation. Vanilla never reads it
+    // again before writing it (ApplySimpleRotation writes it first), so this only matters for other mods.
+    private static void ComplexRotationPostfix(ProceduralWeaponAnimation __instance)
+    {
+        Transform frame = _shiftFrame;
+        if (frame is null || _activePatch != PatchComplex || !ReferenceEquals(__instance, _shiftOwner)) return;
+        try
+        {
+            _temporaryPositionRef(__instance) += frame.position;
+        }
+        catch (Exception error)
+        {
+            Fail("ApplyComplexRotation world hand-back", error);
+        }
+    }
+
+    // ---- world view for other mods ----------------------------------------------------------------------------------------
+
+    // Inside ApplyComplexRotation, PWA._temporaryPosition and the worldPivot argument of DeferredRotateWithCustomOrder /
+    // DeferredRotate hold positions relative to the frame. Other mods patch those inner methods and read them as world positions
+    // (Stance-Overhaul: PreRecoilPosePatch, PostRecoilPosePatch), then mix them with real world positions. Our First prefix
+    // (postfix) writes the world values, our Last prefix (postfix) puts the saved relative values back exactly, so the vanilla
+    // body and our math never see the float world value. A value another mod changed in between is taken over through the frame.
+    private static void OpenWorldView(ProceduralWeaponAnimation __instance)
+    {
+        Vector3 none = default;
+        Open(__instance, ref none, false);
+    }
+
+    private static void OpenWorldViewWithPivot(ProceduralWeaponAnimation __instance, ref Vector3 worldPivot) => Open(__instance, ref worldPivot, true);
+
+    private static void CloseWorldView()
+    {
+        Vector3 none = default;
+        Close(ref none);
+    }
+
+    private static void CloseWorldViewWithPivot(ref Vector3 worldPivot) => Close(ref worldPivot);
+
+    // Restores the field if a skipped or throwing patch left the bracket open (the argument no longer matters then).
+    private static Exception WorldViewFinalizer(Exception __exception)
+    {
+        CloseWorldView();
+        return __exception;
+    }
+
+    private static void Open(ProceduralWeaponAnimation pwa, ref Vector3 pivot, bool hasPivot)
+    {
+        if (_viewOpen) CloseWorldView();
+        Transform frame = _shiftFrame;
+        if (frame is null || _activePatch != PatchComplex || !ReferenceEquals(pwa, _shiftOwner)) return;
+        try
+        {
+            // Everything that can throw comes before the first write.
+            Vector3 origin = frame.position;
+            ref Vector3 field = ref _temporaryPositionRef(pwa);
+            _viewOrigin = origin;
+            _viewOwner = pwa;
+            _viewHasPivot = hasPivot;
+            _viewSavedPosition = field;
+            _viewWrittenPosition = field + origin;
+            field = _viewWrittenPosition;
+            if (hasPivot)
+            {
+                _viewSavedPivot = pivot;
+                _viewWrittenPivot = pivot + origin;
+                pivot = _viewWrittenPivot;
+            }
+            _viewOpen = true;
+            _worldViews++;
+        }
+        catch (Exception error)
+        {
+            Fail("world view", error);
+        }
+    }
+
+    private static void Close(ref Vector3 pivot)
+    {
+        if (!_viewOpen) return;
+        _viewOpen = false;
+        ref Vector3 field = ref _temporaryPositionRef(_viewOwner);
+        field = Restore(field, _viewWrittenPosition, _viewSavedPosition);
+        if (_viewHasPivot) pivot = Restore(pivot, _viewWrittenPivot, _viewSavedPivot);
+        _viewOwner = null;
+    }
+
+    // Exact comparison (Vector3.Equals, not the tolerant ==): any change by another mod is taken over.
+    private static Vector3 Restore(Vector3 current, Vector3 written, Vector3 saved)
+    {
+        if (current.Equals(written)) return saved;
+        _foreignWrites++;
+        return current - _viewOrigin;
     }
 
     // True when the local main player owns pwa; observed and spectated players always run vanilla.
@@ -328,6 +470,7 @@ internal static class PrecisePoseMath
     private static void Enter(ProceduralWeaponAnimation pwa, int patch, bool cameraFrame)
     {
         _shiftFrame = null;
+        _shiftOwner = null;
         if (_failed || !Settings.PrecisePoseMathEnabled.Value) return;
         try
         {
@@ -340,6 +483,7 @@ internal static class PrecisePoseMath
             Transform frame = anchor.parent;
             if (frame == null || !HasInvertibleScale(frame)) return;
             _shiftFrame = frame;
+            _shiftOwner = pwa;
             _activePatch = patch;
             Calls[patch]++;
         }
@@ -656,6 +800,8 @@ internal static class PrecisePoseMath
             .Append(", lerps done in local space: ").Append(_shiftLerped)
             .Append(", left as vanilla (hierarchy not covered): ").Append(_shiftFallbacks)
             .Append(", max |vanilla write - ours|: ").Append(Micrometres(_maxShiftSq)).AppendLine(" um");
+        sb.Append("World view for other mods' patches (DeferredRotateWithCustomOrder / DeferredRotate / ApplyAimingAlignment): brackets ")
+            .Append(_worldViews).Append(", values changed by another mod and taken over: ").Append(_foreignWrites).AppendLine();
         ResetWindow();
     }
 

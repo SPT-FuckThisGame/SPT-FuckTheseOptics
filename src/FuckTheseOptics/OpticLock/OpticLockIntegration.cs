@@ -95,6 +95,45 @@ internal sealed class OpticLockIntegration : IDisposable
     private NightVision _night;
     private ThermalVision _thermal;
 
+    // Activation waits until the lens's quantized RT size need has not changed for SettleSeconds. During aim-in (and zoom) the need
+    // changes every frame; growing at once re-created the optic RT (SetResolution), the motion target and the reticle targets on
+    // every 16 px step, a burst of allocations over the transition. Any change restarts the wait, not only growth: a need that
+    // peaked early (oblique lens while the scope comes up) and then shrank passed a grow-only check while the scope was still
+    // moving, and the lock then grew on every step of the rest of the aim-in. The native optic shows until then.
+    private const float SettleSeconds = 0.1f;
+    private int _settleLens;
+    private int _settleSize;
+    private int _settleLast;
+    private float _settleSince;
+    private float _settleBegan;
+
+    // Debug logging only: resizes and Updates without a render-time need while locked, and the lock start, reported when the lock ends.
+    private int _resizes;
+    private int _missedNeed;
+
+    // Shrinking waits until the smaller size has held for ShrinkSeconds; growth stays immediate (the disc must fit). An external
+    // user's log (2026-11-08) showed 20-23 resizes per lock starting and ending at 736 px with a render-time need every frame: the
+    // render-time need itself swung past the 75% shrink threshold and back, so grow/shrink alternated through the aim.
+    private const float ShrinkSeconds = 0.5f;
+    private float _shrinkSince = -1f;
+    private int _lockFrame;
+    private Shader _verifiedLensShader;
+
+    // A lens waits for the settle: its fields are set (as in TryActivate) so the main camera's pre-cull can measure the render-time
+    // need into _renderNeed. The Update-time pose lags EFT's aim animation (see _renderNeed), so its need stopped growing at aim-in
+    // start and the settle passed 0.1 s in, while the render-time disc was still growing.
+    private bool _pending;
+
+    // Aim-out keeps the optic RT at this feature's size (parked) and keeps every GPU resource (_holding): re-creating them on each
+    // aim-in was the remaining stutter after the settle fix (user video 2026-11-08: one burst per aim-in, at activation). The native
+    // size comes back when the native optic itself is shown for UnparkSeconds (an unsupported scope), or with ReleaseAll.
+    private const float UnparkSeconds = 0.25f;
+    private OpticCameraManager _parkedManager;
+    private int _parkedNative;
+    private int _parkedLens;
+    private float _nativeSince = -1f;
+    private bool _holding;
+
     // Active state.
     private bool _active;
     private Camera _main;
@@ -285,26 +324,41 @@ internal sealed class OpticLockIntegration : IDisposable
         if (!_ready) return;
         try
         {
-            if (_failed)
+            if (_failed || !Settings.OpticLockEnabled.Value)
             {
-                if (_active) Deactivate();
+                _settleLens = 0;
+                if (_active) Deactivate(false, _failed ? "feature failed" : "feature turned off");
+                else if (_pending) Clear();
+                ReleaseAll();
                 return;
             }
 
             _calibration.Poll();
-            if (!Settings.OpticLockEnabled.Value || !TryScene(out var scene))
+            if (!TryScene(out var scene))
             {
-                if (_active) Deactivate();
+                _settleLens = 0;
+                if (_active) Deactivate(true, _sceneMiss);
+                else if (_pending) Clear();
+                TrackNative();
                 return;
             }
 
             if (_active && !Matches(scene))
             {
-                Deactivate();
+                Deactivate(true, MismatchReason(scene));
                 return;
             }
 
-            if (!_active && !TryActivate(scene)) return;
+            // Not locked yet: while waiting for the settle the parked size is wanted; otherwise (rejected lens, calibration pending)
+            // the native optic is on screen.
+            if (!_active && !TryActivate(scene))
+            {
+                if (_pending) _nativeSince = -1f;
+                else TrackNative();
+                return;
+            }
+
+            _nativeSince = -1f;
             Tick();
         }
         catch (Exception exception)
@@ -533,24 +587,24 @@ internal sealed class OpticLockIntegration : IDisposable
     {
         scene = default;
         var cameras = CameraManager.Instance;
-        if (cameras == null) return false;
+        if (cameras == null) return Miss("no CameraManager");
         var mainCamera = cameras.Camera;
         var opticManager = cameras.OpticCameraManager;
-        if (mainCamera == null || opticManager == null) return false;
+        if (mainCamera == null || opticManager == null) return Miss("no main camera or optic manager");
         var opticCamera = opticManager.Camera;
-        if (opticCamera == null || !opticCamera.isActiveAndEnabled) return false;
+        if (opticCamera == null || !opticCamera.isActiveAndEnabled) return Miss("optic camera inactive");
         var opticSight = opticManager.CurrentOpticSight;
-        if (opticSight == null) return false;
+        if (opticSight == null) return Miss("no current optic sight");
         var lensRenderer = opticSight.LensRenderer;
         var meshRenderer = lensRenderer as MeshRenderer;
-        if (meshRenderer == null) return false;
+        if (meshRenderer == null) return Miss("lens is not a MeshRenderer");
 
         // Ordinary magnified scopes only: night vision and thermal scopes keep the native path.
         var scope = opticSight.ScopeData;
         if (scope == null || (scope.NightVisionData != null && scope.NightVisionData.NightVision) ||
             (scope.ThermalVisionData != null && scope.ThermalVisionData.ThermalVision))
         {
-            return false;
+            return Miss("night/thermal scope");
         }
 
         if (!ReferenceEquals(_cachedOptic, opticCamera))
@@ -562,19 +616,19 @@ internal sealed class OpticLockIntegration : IDisposable
 
         if ((_night != null && _night.isActiveAndEnabled && _night.On) || (_thermal != null && _thermal.isActiveAndEnabled && _thermal.On))
         {
-            return false;
+            return Miss("night/thermal vision on");
         }
 
         // OutputOptic must draw this same lens, or the window/reticle passes that the composite drops would be lost.
         var ssaaComponent = cameras.SSAA;
-        if (ssaaComponent == null) return false;
+        if (ssaaComponent == null) return Miss("no SSAA");
         var propagator = _propagatorOf(ssaaComponent);
-        if (propagator == null || !ReferenceEquals(_lensOf(propagator), lensRenderer)) return false;
+        if (propagator == null || !ReferenceEquals(_lensOf(propagator), lensRenderer)) return Miss("SSAA propagator draws another lens");
         var lensShared = meshRenderer.sharedMaterial;
         if (lensShared == null || !lensShared.HasProperty(MaskTexId) || !lensShared.HasProperty(ScalesId) ||
             !lensShared.HasProperty(ShiftsId) || !lensShared.HasProperty(ShiftDirectionId))
         {
-            return false;
+            return Miss("lens material lacks optic properties");
         }
 
         scene.Main = mainCamera;
@@ -591,6 +645,49 @@ internal sealed class OpticLockIntegration : IDisposable
     private bool Matches(in Scene scene) => scene.Main == _main && scene.Optic == _optic && ReferenceEquals(scene.Manager, _manager) &&
         scene.Sight == _sight && scene.Lens == _lens && scene.LensMaterial == _lensMaterial && scene.Mask == _maskTexture && scene.Ssaa == _ssaa;
 
+    private bool Miss(string reason)
+    {
+        _sceneMiss = reason;
+        return false;
+    }
+
+    // Debug logging only: which part of the scene changed under an active lock.
+    private string MismatchReason(in Scene scene) =>
+        scene.Main != _main ? "main camera changed" :
+        scene.Optic != _optic ? "optic camera changed" :
+        !ReferenceEquals(scene.Manager, _manager) ? "optic manager changed" :
+        scene.Sight != _sight ? "optic sight changed" :
+        scene.Lens != _lens ? "lens changed" :
+        scene.LensMaterial != _lensMaterial ? "lens material changed" :
+        scene.Mask != _maskTexture ? "scope mask changed" : "SSAA changed";
+
+    // Lock/unlock lines, at most LockLogLimit per second; a lock flapping every frame would otherwise log per frame.
+    private const int LockLogLimit = 10;
+    private string _sceneMiss = "";
+    private float _lockLogWindow;
+    private int _lockLogCount;
+    private int _lockLogSuppressed;
+
+    private void LogLock(string message)
+    {
+        float now = Time.unscaledTime;
+        if (now - _lockLogWindow >= 1f)
+        {
+            if (_lockLogSuppressed > 0) Plugin.LogDebug("Optic Lock: " + _lockLogSuppressed + " lock/unlock lines suppressed in the last second.");
+            _lockLogWindow = now;
+            _lockLogCount = 0;
+            _lockLogSuppressed = 0;
+        }
+
+        if (++_lockLogCount > LockLogLimit)
+        {
+            _lockLogSuppressed++;
+            return;
+        }
+
+        Plugin.LogDebug(message);
+    }
+
     private void Reject(in Scene scene, string reason)
     {
         _rejectedLens = scene.Lens.GetInstanceID();
@@ -600,13 +697,19 @@ internal sealed class OpticLockIntegration : IDisposable
 
     private bool TryActivate(in Scene scene)
     {
-        if (scene.Lens.GetInstanceID() == _rejectedLens) return false;
+        int lensId = scene.Lens.GetInstanceID();
+        int renderNeed = lensId == _settleLens ? _renderNeed : 0;
+        _renderNeed = 0;
+        if (_pending) Clear();
+        if (lensId == _rejectedLens) return false;
         var shader = scene.LensMaterial.shader;
-        if (shader == null || shader.name != LensShaderName)
+        if (shader == null || (!ReferenceEquals(shader, _verifiedLensShader) && shader.name != LensShaderName))
         {
             Reject(scene, "lens shader is not " + LensShaderName);
             return false;
         }
+
+        _verifiedLensShader = shader;
 
         var filter = scene.Lens.GetComponent<MeshFilter>();
         var mesh = filter != null ? filter.sharedMesh : null;
@@ -666,19 +769,48 @@ internal sealed class OpticLockIntegration : IDisposable
             return false;
         }
 
-        int next = OpticLockMath.NextSize(0, geometry.Need);
+        int need = Math.Max(geometry.Need, renderNeed);
+        int next = OpticLockMath.NextSize(0, need);
         if (next == 0)
         {
             Clear();
             return false;
         }
 
+        // The lens the RT was parked for locks at once when the parked size already fits. Any other lens (weapon or scope swap) waits
+        // for the settle like a first aim: locking it early at a foreign parked size grew the RT on every step of its aim-in (debug log
+        // 2026-11-08: 5 resizes on the first aim after a weapon swap). After the settle the parked size is kept if it fits (hysteresis).
+        bool parked = ReferenceEquals(_parkedManager, _manager);
+        int parkedSize = parked ? _manager.OpticFinalResolution : 0;
+        int current = parked && lensId == _parkedLens ? parkedSize : 0;
+        next = OpticLockMath.NextSize(current, need);
+        if (next != current)
+        {
+            if (!Settled(lensId, next))
+            {
+                _pending = true;
+                return false;
+            }
+
+            next = OpticLockMath.NextSize(Math.Max(_settleSize, parkedSize), need);
+        }
+
+        _settleLens = 0;
+
         try
         {
-            _nativeResolution = _manager.OpticFinalResolution;
-            _size = _nativeResolution;
+            _nativeResolution = parked ? _parkedNative : _manager.OpticFinalResolution;
+            _size = _manager.OpticFinalResolution;
+            if (parked)
+            {
+                _parkedManager = null;
+                _nativeSince = -1f;
+            }
+
+            _holding = true;
             ResetTemporalState();
-            Resize(next);
+            if (next != _size) Resize(next);
+            else _material.SetTexture(OpticTexId, _optic.targetTexture);
             _material.SetTexture(MaskScopeId, _maskTexture);
             _view = Settings.OpticLockView.Value;
             _fadeScale = 1f - _lensMaterial.GetFloat(SwitchId);
@@ -689,38 +821,100 @@ internal sealed class OpticLockIntegration : IDisposable
             Install();
             SetTemporal(WantTemporal());
             _active = true;
+            _resizes = 0;
+            _missedNeed = 0;
+            _lockFrame = Time.frameCount;
+            if (Logging)
+            {
+                LogLock("Optic Lock: locked " + _lens.name + " at " + _size + " px (native " + _nativeResolution + ", " +
+                    (parked ? "parked RT" : "settled after " + (int)((Time.unscaledTime - _settleBegan) * 1000f) + " ms") + ").");
+            }
         }
         catch
         {
-            Deactivate();
+            Deactivate(false, "activation failed");
             throw;
         }
 
         return true;
     }
 
-    // Update while active: follow the lens (size hysteresis) and refresh slowly-changing inputs. The RT is sized from
-    // the render-time geometry (renderNeed); the Update-time geometry is only the fallback before the first locked render.
+    // True once the quantized RT size this lens needs has neither grown past its maximum nor drifted more than one quantum from the
+    // size at the last restart for SettleSeconds (unscaled time). One quantum of flicker (sway at a bucket edge) does not restart the
+    // wait, or it might never end. _settleSize keeps the largest size seen while waiting.
+    private bool Settled(int lens, int size)
+    {
+        float now = Time.unscaledTime;
+        if (lens != _settleLens)
+        {
+            _settleLens = lens;
+            _settleSize = 0;
+            _settleLast = 0;
+            _settleBegan = now;
+        }
+
+        if (size > _settleSize || Math.Abs(size - _settleLast) > OpticLockMath.Quantum)
+        {
+            if (size > _settleSize) _settleSize = size;
+            _settleLast = size;
+            _settleSince = now;
+            return false;
+        }
+
+        return now - _settleSince >= SettleSeconds;
+    }
+
+    private static bool Logging => Settings.DebugLogging != null && Settings.DebugLogging.Value;
+
+    // Update while active: follow the lens (size hysteresis) and refresh slowly-changing inputs. The RT is sized only from the
+    // render-time geometry (renderNeed). A frame without one (no locked optic render, e.g. right after a resize) keeps the size:
+    // falling back to the Update-time geometry, which lags the aim animation and underestimates the disc, shrank the RT on such
+    // frames, the next render grew it back, and that resize again left a frame without a render-time need. The debug log showed
+    // 12-22 resizes per lock while the size started and ended the same (2026-11-08), for the whole aim-in.
     private void Tick()
     {
         _view = Settings.OpticLockView.Value;
         _material.SetFloat(EdgeInsetId, Settings.OpticLockEdgeInset.Value);
-        if (!ComputeGeometry(out var geometry))
+        if (!ComputeGeometry(out _))
         {
-            Deactivate();
+            Deactivate(true, "lens geometry lost");
             return;
         }
 
-        int need = _renderNeed > 0 ? _renderNeed : geometry.Need;
+        int need = _renderNeed;
         _renderNeed = 0;
-        int next = OpticLockMath.NextSize(_size, need);
-        if (next == 0)
+        if (need == 0) _missedNeed++;
+        else
         {
-            Deactivate();
-            return;
+            int next = OpticLockMath.NextSize(_size, need);
+            if (next == 0)
+            {
+                Deactivate(true, "disc exceeds the maximum RT size");
+                return;
+            }
+
+            float now = Time.unscaledTime;
+            if (next > _size || (next < _size && _shrinkSince >= 0f && now - _shrinkSince >= ShrinkSeconds))
+            {
+                if (Logging)
+                {
+                    LogLock("Optic Lock: resize " + _size + " -> " + next + " px (render need " + need + ", main " + _main.pixelWidth + "x" +
+                        _main.pixelHeight + ", fov " + _main.fieldOfView.ToString("0.##", CultureInfo.InvariantCulture) + ").");
+                }
+
+                Resize(next);
+                _shrinkSince = -1f;
+            }
+            else if (next < _size)
+            {
+                if (_shrinkSince < 0f) _shrinkSince = now;
+            }
+            else
+            {
+                _shrinkSince = -1f;
+            }
         }
 
-        if (next != _size) Resize(next);
         bool wanted = WantTemporal();
         if (wanted != _temporal) SetTemporal(wanted);
 
@@ -732,6 +926,7 @@ internal sealed class OpticLockIntegration : IDisposable
     private void Resize(int next)
     {
         _manager.SetResolution(next);
+        if (_active) _resizes++;
         _size = next;
         _material.SetTexture(OpticTexId, _optic.targetTexture);
 
@@ -834,7 +1029,7 @@ internal sealed class OpticLockIntegration : IDisposable
 
     internal void OnPreCull(PostProcessLayer layer)
     {
-        if (!_active && !_grassPending) return;
+        if (!_active && !_pending && !_grassPending) return;
         bool locked = false;
         Matrix4x4 grassVp = default;
         Matrix4x4 grassPrevious = default;
@@ -864,6 +1059,18 @@ internal sealed class OpticLockIntegration : IDisposable
                     RestoreBlend();
                     ValidateMain();
                 }
+            }
+            catch (Exception exception)
+            {
+                Fail(exception);
+            }
+        }
+        else if (_pending && ReferenceEquals(layer, _mainLayer))
+        {
+            // Same pose and projection as ValidateMain: the disc as this frame renders it.
+            try
+            {
+                if (ComputeGeometry(out var geometry, true) && geometry.Need > _renderNeed) _renderNeed = geometry.Need;
             }
             catch (Exception exception)
             {
@@ -1009,9 +1216,12 @@ internal sealed class OpticLockIntegration : IDisposable
 
     private void CreateEdgeBuffers()
     {
-        ReleaseEdgeBuffers();
-        _edgeRead = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopyDestination, EdgeSectors, sizeof(uint));
-        _edgeWrite = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, EdgeSectors, sizeof(uint));
+        if (_edgeRead == null)
+        {
+            _edgeRead = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopyDestination, EdgeSectors, sizeof(uint));
+            _edgeWrite = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, EdgeSectors, sizeof(uint));
+        }
+
         _edgeRead.SetData(EdgeZero);
         _edgeWrite.SetData(EdgeZero);
         _material.SetBuffer(EdgeReadName, _edgeRead);
@@ -1042,6 +1252,7 @@ internal sealed class OpticLockIntegration : IDisposable
         _edgeReadable = false;
         _ogValid = false;
         _ogLastX = _ogLastY = _ogPrevX = _ogPrevY = _dogX = _dogY = 0;
+        _shrinkSince = -1f;
     }
 
     // Both layers must run TAA (jitter and motion vectors); DLSS and FSR use TAA jitter, so this covers them.
@@ -1062,7 +1273,7 @@ internal sealed class OpticLockIntegration : IDisposable
         if (on)
         {
             CreateTargets();
-            _captureCommands = new CommandBuffer { name = "FTO Optic Lock motion capture" };
+            _captureCommands ??= new CommandBuffer { name = "FTO Optic Lock motion capture" };
             RecordCapture();
             _optic.AddCommandBuffer(CameraEvent.BeforeImageEffectsOpaque, _captureCommands);
             _captureInstalled = true;
@@ -1083,6 +1294,12 @@ internal sealed class OpticLockIntegration : IDisposable
     // Disc-sized and RT-aligned: optic texel t holds the optic's motion for main pixel t + Og.
     private void CreateTargets()
     {
+        if (_opticMotion != null && _opticMotion.width == _size)
+        {
+            _material.SetTexture(MotionTexId, _opticMotion);
+            return;
+        }
+
         ReleaseTargets();
         _opticMotion = NewTarget("motion", RenderTextureFormat.RGHalf, _size, FilterMode.Point);
         _material.SetTexture(MotionTexId, _opticMotion);
@@ -1137,8 +1354,6 @@ internal sealed class OpticLockIntegration : IDisposable
     {
         if (_captureInstalled && _optic != null) _optic.RemoveCommandBuffer(CameraEvent.BeforeImageEffectsOpaque, _captureCommands);
         _captureInstalled = false;
-        _captureCommands?.Release();
-        _captureCommands = null;
     }
 
     // _BlendGrassMv is the global GPUInstancerManager sets to 1 in CreateMotionVectorsData and to 0 in DisposeMotionVectorsData.
@@ -1193,10 +1408,11 @@ internal sealed class OpticLockIntegration : IDisposable
 
     private void Install()
     {
-        _maskCommands = new CommandBuffer { name = "FTO Optic Lock depth mask" };
+        _maskCommands ??= new CommandBuffer { name = "FTO Optic Lock depth mask" };
+        _maskCommands.Clear();
         _maskCommands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
         _maskCommands.DrawProcedural(Matrix4x4.identity, _material, _depthMaskPass, MeshTopology.Triangles, 3);
-        _mainCommands = new CommandBuffer { name = "FTO Optic Lock composite" };
+        _mainCommands ??= new CommandBuffer { name = "FTO Optic Lock composite" };
         RecordMain();
         foreach (var commands in _optic.GetCommandBuffers(CameraEvent.BeforeGBuffer))
         {
@@ -1210,8 +1426,15 @@ internal sealed class OpticLockIntegration : IDisposable
         _main.AddCommandBuffer(CameraEvent.AfterForwardAlpha, _mainCommands);
     }
 
-    private void Deactivate()
+    // park: a routine deactivation (aim-out, lens change) keeps this feature's RT size for the next activation. reason: debug log only.
+    private void Deactivate(bool park, string reason)
     {
+        if (_active && Logging)
+        {
+            LogLock("Optic Lock: unlocked (" + reason + ") after " + (Time.frameCount - _lockFrame) + " frames, " + _resizes +
+                " resizes while locked, " + _missedNeed + " updates without a render-time size, " + _size + " px " + (park ? "kept." : "released."));
+        }
+
         _active = false;
         RestoreBlend();
         try
@@ -1227,7 +1450,17 @@ internal sealed class OpticLockIntegration : IDisposable
             RestoreResolve();
             if (_manager != null && _manager.Camera != null && _nativeResolution > 0 && _size != _nativeResolution)
             {
-                _manager.SetResolution(_nativeResolution);
+                if (park)
+                {
+                    _parkedManager = _manager;
+                    _parkedNative = _nativeResolution;
+                    _parkedLens = _lens.GetInstanceID();
+                    _nativeSince = -1f;
+                }
+                else
+                {
+                    _manager.SetResolution(_nativeResolution);
+                }
             }
         }
         finally
@@ -1236,8 +1469,44 @@ internal sealed class OpticLockIntegration : IDisposable
         }
     }
 
-    private void Clear()
+    // No lock this frame: give the native size back once the native optic itself has been on screen for UnparkSeconds (an unsupported
+    // scope; brief gaps such as the first aim-in frames keep the park). A destroyed optic camera (raid end) drops everything.
+    private void TrackNative()
     {
+        var manager = _parkedManager;
+        if (manager == null) return;
+        var camera = manager.Camera;
+        if (camera == null)
+        {
+            ReleaseAll();
+            return;
+        }
+
+        if (!camera.isActiveAndEnabled)
+        {
+            _nativeSince = -1f;
+            return;
+        }
+
+        float now = Time.unscaledTime;
+        if (_nativeSince < 0f) _nativeSince = now;
+        else if (now - _nativeSince >= UnparkSeconds) Unpark();
+    }
+
+    private void Unpark()
+    {
+        var manager = _parkedManager;
+        _parkedManager = null;
+        _nativeSince = -1f;
+        if (manager != null && manager.Camera != null && manager.OpticFinalResolution != _parkedNative) manager.SetResolution(_parkedNative);
+    }
+
+    // Feature off, failed or disposed: native RT size back and every kept GPU resource released.
+    private void ReleaseAll()
+    {
+        Unpark();
+        if (!_holding) return;
+        _holding = false;
         _mainCommands?.Release();
         _mainCommands = null;
         _maskCommands?.Release();
@@ -1247,10 +1516,16 @@ internal sealed class OpticLockIntegration : IDisposable
         ReleaseTargets();
         ReleaseReticleTargets();
         ReleaseEdgeBuffers();
+    }
+
+    private void Clear()
+    {
+        _reticleFrame = -1;
         _nativeMask = null;
         _temporal = false;
         _resolveDisabled = false;
         _captureInstalled = false;
+        _pending = false;
         _main = null;
         _optic = null;
         _manager = null;
@@ -1278,7 +1553,9 @@ internal sealed class OpticLockIntegration : IDisposable
         _grassCamera = null;
         try
         {
-            if (_active) Deactivate();
+            if (_active) Deactivate(false, "dispose");
+            else if (_pending) Clear();
+            ReleaseAll();
         }
         catch (Exception exception)
         {

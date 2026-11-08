@@ -2,6 +2,8 @@ using System;
 using System.Globalization;
 using System.Text;
 using BSG.CameraEffects;
+using Comfort.Common;
+using EFT;
 using EFT.CameraControl;
 using HarmonyLib;
 using UnityEngine;
@@ -116,6 +118,14 @@ internal sealed class OpticLockIntegration : IDisposable
     // render-time need itself swung past the 75% shrink threshold and back, so grow/shrink alternated through the aim.
     private const float ShrinkSeconds = 0.5f;
     private float _shrinkSince = -1f;
+
+    // A second growth within GrowWindowSeconds of the last means the disc is still moving (head turn or stance change while aimed):
+    // the lock parks at its current size and re-locks through the settle (_resettle), the native optic shows meanwhile. Growing at
+    // once re-created the optic RT on almost every frame of the swing, up to 3328 px on a 1728x972 view (user debug log 2026-11-08:
+    // 225 and 122 resizes in two locks, heavy frame drops on head turns and prone to crouch).
+    private const float GrowWindowSeconds = 0.25f;
+    private float _lastGrow = -1f;
+    private bool _resettle;
     private int _lockFrame;
     private Shader _verifiedLensShader;
 
@@ -340,6 +350,19 @@ internal sealed class OpticLockIntegration : IDisposable
                 if (_active) Deactivate(true, _sceneMiss);
                 else if (_pending) Clear();
                 TrackNative();
+                return;
+            }
+
+            // Free look while aimed: the scope swings across the screen and its disc size changes every frame (user debug log
+            // 2026-11-08: 122 and 225 resizes per lock while turning the head). Not locked meanwhile: the native optic shows, the
+            // parked RT stays (no unpark resize), and the next lock waits for the settle because EFT also eases the FOV back.
+            if (HeadTurned())
+            {
+                _settleLens = 0;
+                _resettle = true;
+                if (_active) Deactivate(true, "free look");
+                else if (_pending) Clear();
+                _nativeSince = -1f;
                 return;
             }
 
@@ -784,7 +807,7 @@ internal sealed class OpticLockIntegration : IDisposable
         int parkedSize = parked ? _manager.OpticFinalResolution : 0;
         int current = parked && lensId == _parkedLens ? parkedSize : 0;
         next = OpticLockMath.NextSize(current, need);
-        if (next != current)
+        if (next != current || _resettle)
         {
             if (!Settled(lensId, next))
             {
@@ -796,6 +819,7 @@ internal sealed class OpticLockIntegration : IDisposable
         }
 
         _settleLens = 0;
+        _resettle = false;
 
         try
         {
@@ -822,6 +846,7 @@ internal sealed class OpticLockIntegration : IDisposable
             SetTemporal(WantTemporal());
             _active = true;
             _resizes = 0;
+            _lastGrow = -1f;
             _missedNeed = 0;
             _lockFrame = Time.frameCount;
             if (Logging)
@@ -866,6 +891,16 @@ internal sealed class OpticLockIntegration : IDisposable
 
     private static bool Logging => Settings.DebugLogging != null && Settings.DebugLogging.Value;
 
+    // Player.Look (060080EE @ 0.16.9.40743) is the only writer of Player.HeadRotation: non-zero while the head is turned by
+    // free look and while it eases back, exactly zero at rest (the return snaps |angle| <= 0.01 to 0).
+    private static bool HeadTurned()
+    {
+        if (!Singleton<GameWorld>.Instantiated) return false;
+        GameWorld world = Singleton<GameWorld>.Instance;
+        Player player = world == null ? null : world.MainPlayer;
+        return player != null && player.HeadRotation != Vector3.zero;
+    }
+
     // Update while active: follow the lens (size hysteresis) and refresh slowly-changing inputs. The RT is sized only from the
     // render-time geometry (renderNeed). A frame without one (no locked optic render, e.g. right after a resize) keeps the size:
     // falling back to the Update-time geometry, which lags the aim animation and underestimates the disc, shrank the RT on such
@@ -894,6 +929,13 @@ internal sealed class OpticLockIntegration : IDisposable
             }
 
             float now = Time.unscaledTime;
+            if (next > _size && _lastGrow >= 0f && now - _lastGrow < GrowWindowSeconds)
+            {
+                _resettle = true;
+                Deactivate(true, "disc size still changing");
+                return;
+            }
+
             if (next > _size || (next < _size && _shrinkSince >= 0f && now - _shrinkSince >= ShrinkSeconds))
             {
                 if (Logging)
@@ -902,6 +944,7 @@ internal sealed class OpticLockIntegration : IDisposable
                         _main.pixelHeight + ", fov " + _main.fieldOfView.ToString("0.##", CultureInfo.InvariantCulture) + ").");
                 }
 
+                if (next > _size) _lastGrow = now;
                 Resize(next);
                 _shrinkSince = -1f;
             }

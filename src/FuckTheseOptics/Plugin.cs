@@ -35,6 +35,7 @@ public sealed class Plugin : BaseUnityPlugin
     internal static ManualLogSource Log;
 
     private OpticLockIntegration _opticLock;
+    private OpticCameraGuard _opticCameraGuard;
     private TemporalCapture _temporalCapture;
 
     private void Awake()
@@ -55,6 +56,7 @@ public sealed class Plugin : BaseUnityPlugin
                 TryStart("Weapon camo interop", () => WeaponCamoInterop.Install(WeaponCamoHarmonyId));
             TryStart("Precise pose math", () => PrecisePoseMath.Install(PrecisePoseHarmonyId));
             TryStart("Pixel-locked optics", StartOpticLock);
+            TryStart("Optic camera guard", () => _opticCameraGuard = new OpticCameraGuard());
             TryStart("Temporal capture", StartTemporalCapture);
         }
 
@@ -76,6 +78,7 @@ public sealed class Plugin : BaseUnityPlugin
             TemporalCapture.Request();
         }
 
+        _opticCameraGuard?.Update();
         _opticLock?.Update();
         _temporalCapture?.Update();
         Report.Tick();

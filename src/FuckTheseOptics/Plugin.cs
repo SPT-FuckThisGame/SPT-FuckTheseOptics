@@ -18,15 +18,19 @@ namespace FuckTheseOptics;
 [BepInDependency("com.SPT.core")]
 [BepInDependency(Plugin.FikaHeadlessGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(Plugin.PerformanceScopeGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(Plugin.WeaponCamoGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
 public sealed class Plugin : BaseUnityPlugin
 {
     internal const string FikaHeadlessGuid = "com.fika.headless";
     // PerformanceScope rewrites every OpticCameraManager.SetResolution call, which breaks pixel-locked optics (F12 warning in Settings).
     internal const string PerformanceScopeGuid = "com.pj568.performancescope";
+    // Its decals are drawn with float world matrices and jitter against the camera-relative viewmodel (WeaponCamoInterop).
+    internal const string WeaponCamoGuid = "7Bpencil.WeaponCamoAndStickers";
     internal const string OpticLockHarmonyId = PluginInfo.Guid + ".opticlock";
     internal const string TemporalCaptureHarmonyId = PluginInfo.Guid + ".temporalcapture";
     private const string PrecisePoseHarmonyId = PluginInfo.Guid + ".preciseposemath";
+    private const string WeaponCamoHarmonyId = PluginInfo.Guid + ".weaponcamo";
 
     internal static ManualLogSource Log;
 
@@ -47,6 +51,8 @@ public sealed class Plugin : BaseUnityPlugin
             // Start each feature through TryStart so one failing feature cannot take the plugin down.
             TryStart("Viewmodel render probe", ViewmodelRenderProbe.Install);
             TryStart("Camera-relative viewmodel", ViewmodelCameraRelative.Install);
+            if (Chainloader.PluginInfos.ContainsKey(WeaponCamoGuid))
+                TryStart("Weapon camo interop", () => WeaponCamoInterop.Install(WeaponCamoHarmonyId));
             TryStart("Precise pose math", () => PrecisePoseMath.Install(PrecisePoseHarmonyId));
             TryStart("Pixel-locked optics", StartOpticLock);
             TryStart("Temporal capture", StartTemporalCapture);
@@ -82,6 +88,7 @@ public sealed class Plugin : BaseUnityPlugin
         _opticLock?.Dispose();
         OpticLockBundle.Unload();
         PrecisePoseMath.Uninstall();
+        WeaponCamoInterop.Uninstall();
         ViewmodelCameraRelative.Uninstall();
         ViewmodelRenderProbe.Uninstall();
     }

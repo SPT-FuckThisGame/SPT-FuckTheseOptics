@@ -138,19 +138,31 @@ internal static class OpticLockMath
     // PL = A * Ps. A is a clip-space affine: x' = M00 x + M01 y + kx w, y' = M10 x + M11 y + ky w, z and w unchanged,
     // with M = J / n and k = 2 (s0 - Og) / n - 1. It maps the native optic NDC n_o (c = (n_o + 1) / 2) onto
     // RT NDC q = (J n_o) / n + k, i.e. main pixel s0 + J n_o / 2 lands on RT pixel s - Og.
-    internal static Matrix4x4 LockedProjection(in Matrix4x4 ps, Vector4 j, Vector2 s0, int ogx, int ogy, int n)
+    internal static Matrix4x4 LockedProjection(in Matrix4x4 ps, Vector4 j, Vector2 s0, int ogx, int ogy, int n) =>
+        Affine(ps, j, LockOffset(s0, ogx, ogy, n), n);
+
+    // k of LockedProjection: the disc centre's offset from the RT centre in RT NDC, at most one RT pixel (Origin rounds).
+    internal static Vector2 LockOffset(Vector2 s0, int ogx, int ogy, int n) =>
+        new Vector2(2f * (s0.x - ogx) / n - 1f, 2f * (s0.y - ogy) / n - 1f);
+
+    // Custom/Crossfair scales clip.xy by _Scale after the projection (docs/design.md, Optic Lock item 15). That also scales A's
+    // translation k·w, which pulled the reticle from the disc centre s0 toward the RT centre Og + n/2, an integer lattice point:
+    // up to half an internal pixel, stepping by one pixel whenever Og steps while breathing moves s0 smoothly. Dividing k by the
+    // scale keeps the optic axis (where the reticle is centred) on s0 after the shader's scale.
+    internal static Matrix4x4 ReticleProjection(in Matrix4x4 ps, Vector4 j, Vector2 s0, int ogx, int ogy, int n, float scale) =>
+        Affine(ps, j, LockOffset(s0, ogx, ogy, n) / scale, n);
+
+    private static Matrix4x4 Affine(in Matrix4x4 ps, Vector4 j, Vector2 k, int n)
     {
         float m00 = j.x / n;
         float m01 = j.y / n;
         float m10 = j.z / n;
         float m11 = j.w / n;
-        float kx = 2f * (s0.x - ogx) / n - 1f;
-        float ky = 2f * (s0.y - ogy) / n - 1f;
         var r = ps;
         for (int c = 0; c < 4; c++)
         {
-            r[0, c] = m00 * ps[0, c] + m01 * ps[1, c] + kx * ps[3, c];
-            r[1, c] = m10 * ps[0, c] + m11 * ps[1, c] + ky * ps[3, c];
+            r[0, c] = m00 * ps[0, c] + m01 * ps[1, c] + k.x * ps[3, c];
+            r[1, c] = m10 * ps[0, c] + m11 * ps[1, c] + k.y * ps[3, c];
         }
 
         return r;

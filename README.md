@@ -25,6 +25,7 @@ Client-local: each client fixes its own viewmodel. On a Fika headless client (`c
 
 - Stance-Overhaul (Realism) / Fontaine's FOV Fix: supported since 0.3.5. Earlier versions handed Stance-Overhaul positions it misreads, which could throw the camera or the gun off while aiming or firing. With Stance-Overhaul's "Alternative Aiming System" on, that mod moves the weapon from float world positions itself, so small scope jumps far from the map origin can partly return.
 - PerformanceScope: breaks pixel-locked optics, see the settings table.
+- WeaponCamoAndStickers (7Bpencil.WeaponCamoAndStickers 1.19.0): supported since 0.4.0. Far from the map origin its camo and stickers on your own first-person weapon (and in the scope view) used to jitter against the weapon; they are now drawn camera-relative like the weapon itself. Nothing to configure. Decals on other players, dropped items and preview windows are unchanged.
 
 ## Data locations
 

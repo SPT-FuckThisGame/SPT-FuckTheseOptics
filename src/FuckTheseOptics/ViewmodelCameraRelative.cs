@@ -373,6 +373,8 @@ internal static unsafe class ViewmodelCameraRelative
     private static readonly double[] LinkC = new double[9];
     private static readonly double[] QueryLinkA = new double[9];   // TryGetCameraRelative's own copies: a query never touches the publish path's working data
     private static readonly double[] QueryLinkC = new double[9];
+    private static readonly Transform[] QueryChain = new Transform[32];  // TryGetCameraRelative(Transform): transforms between the queried one and the nearest table node
+    private static readonly double[] QueryPose = new double[24];           // two 12-double poses, alternating while composing that chain
 
     // Statistics for the report (since the last report, except where noted).
     private static long _framesPublished, _framesSkipped, _chainFallbacks;
@@ -1053,7 +1055,7 @@ internal static unsafe class ViewmodelCameraRelative
         return mode;
     }
 
-    // ---------------------------------------------------------------- precise pose for other consumers (Optic Lock)
+    // ---------------------------------------------------------------- precise pose for other consumers (Optic Lock, weapon camo interop)
 
     // Camera-relative pose of a table renderer for the FPS camera's current transforms, in the hook's convention: model is the node
     // matrix of a plain MeshRenderer (renderer.localToWorldMatrix) with its translation replaced by (renderer origin - fps camera
@@ -1119,6 +1121,198 @@ internal static unsafe class ViewmodelCameraRelative
         return true;
     }
 
+    // Camera-relative localToWorld of a transform below the local player's weapon container, for the FPS camera or the optic camera
+    // (weapon camo interop: the decals are drawn as meshes with float world matrices, which jitter against this viewmodel far from the
+    // origin). model is transform.localToWorldMatrix with its translation replaced by (transform origin - camera position), composed
+    // in double: the transform's origin in the weapon container's frame (the nearest table node below it, then its local TRS up to
+    // the transform) goes through the same chain the publish uses (FPS camera: ResolveTranslation's weapon branch; optic camera: the
+    // optic frame's chains relative to the eye minus the optic pivot's, plus pivot - camera). view is camera.worldToCameraMatrix
+    // without its translation. False (outputs default) when the spike is not attached or latched, camera is neither the FPS camera
+    // nor the current optic camera, the table is not current (this never rebuilds and never marks it dirty), the transform is not
+    // below the weapon container (the hands tree is not supported), the chain is further than ChainDeviationLimit from the float
+    // world difference, or the FPS camera is further than MaxCameraOffset from the eye. Reads the transforms at call time (only the
+    // nodes of the eye, ribcage, pivot and the transform's chain are recomputed); no statistics are touched. Main thread; does not
+    // allocate or log.
+    internal static bool TryGetCameraRelative(Transform transform, Camera camera, out Matrix4x4 model, out Matrix4x4 view)
+    {
+        model = default;
+        view = default;
+        if (_failed || !_attached || _shared == null || transform == null || camera == null) return false;
+        try
+        {
+            return ComputeCameraRelative(transform, camera, out model, out view);
+        }
+        catch (Exception error)
+        {
+            model = default;
+            view = default;
+            Fail("TryGetCameraRelative", error);
+            return false;
+        }
+    }
+
+    private static bool ComputeCameraRelative(Transform transform, Camera camera, out Matrix4x4 model, out Matrix4x4 view)
+    {
+        model = default;
+        view = default;
+        if (!CameraManager.Exist) return false;
+        CameraManager manager = CameraManager.Instance;
+        OpticCameraManager opticManager = null;
+        if (manager.Camera != camera)
+        {
+            opticManager = manager.OpticCameraManager;
+            if (opticManager == null || opticManager.Camera != camera) return false;
+        }
+
+        Player player = MainPlayer();
+        Transform eye = player == null ? null : player.CameraPosition;
+        if (eye == null || !player.FirstPersonPointOfView) return false;
+        if (_tablePlayer != player || _tableEye != eye || _tableController != ControllerObject(player)) return false;
+        if (_weaponRoot == null || !NodeRootsAlive()) return false;
+        Transform pivot = null;
+        if (opticManager != null)
+        {
+            pivot = OpticFrames.PivotOf(opticManager);
+            if (_tableDirty || pivot == null || pivot != _opticPivot || _opticPivotNode == NodeInvalid) return false;
+        }
+
+        // The FPS chains are relative to the camera; the optic chains relative to the eye (offset zero), the pivot's chain is then taken off.
+        Vector3 cameraPosition = camera.transform.position;
+        Vector3 referencePosition = opticManager == null ? cameraPosition : eye.position;
+        Vector3 offsetVector = opticManager == null ? cameraPosition - eye.position : Vector3.zero;
+        if (offsetVector.magnitude > MaxCameraOffset) return false;
+        if (_handsTreeOk && !UpdateNodeChain(_eyeNode)) return false;
+        if (_handsTreeOk && _ribNode >= 0 && !UpdateNodeChain(_ribNode)) return false;
+        if (opticManager != null && !UpdateNodeChain(_opticPivotNode)) return false;
+        if (!TryGetWeaponFramePosition(transform, out double qx, out double qy, out double qz)) return false;
+
+        PrepareChains(referencePosition, offsetVector, QueryLinkA, QueryLinkC, true, out ChainFrame chains);
+        if (!chains.haveWeaponRoot) return false;
+        Matrix4x4 basis = transform.localToWorldMatrix;
+        ApplyWeaponChain(in chains, qx, qy, qz, out double x, out double y, out double z);
+        if (ExceedsDeviation(x, y, z, basis.m03, basis.m13, basis.m23, referencePosition)) return false;
+        if (opticManager != null)
+        {
+            double pqx = 0, pqy = 0, pqz = 0;
+            if (_opticPivotNode >= 0)
+            {
+                int o = _opticPivotNode * 12 + 9;
+                pqx = _nodeAffine[o];
+                pqy = _nodeAffine[o + 1];
+                pqz = _nodeAffine[o + 2];
+            }
+
+            ApplyWeaponChain(in chains, pqx, pqy, pqz, out double px, out double py, out double pz);
+            Vector3 pivotPosition = pivot.position;
+            if (ExceedsDeviation(px, py, pz, pivotPosition.x, pivotPosition.y, pivotPosition.z, referencePosition)) return false;
+            x += (double)pivotPosition.x - cameraPosition.x - px;
+            y += (double)pivotPosition.y - cameraPosition.y - py;
+            z += (double)pivotPosition.z - cameraPosition.z - pz;
+        }
+
+        basis.m03 = (float)x;
+        basis.m13 = (float)y;
+        basis.m23 = (float)z;
+        model = basis;
+        view = camera.worldToCameraMatrix;
+        view.m03 = 0f;
+        view.m13 = 0f;
+        view.m23 = 0f;
+        return true;
+    }
+
+    // The weapon container's frame position (qx, qy, qz) relative to the reference position, as ResolveTranslation's weapon branch
+    // and the optic frame compute it: rotated into the world, plus the container origin (ribcage link, else float difference).
+    private static void ApplyWeaponChain(in ChainFrame c, double qx, double qy, double qz, out double x, out double y, out double z)
+    {
+        Rotate(c.linkC, qx, qy, qz, out x, out y, out z);
+        if (c.linkHolds)
+        {
+            x += c.linkX;
+            y += c.linkY;
+            z += c.linkZ;
+        }
+        else
+        {
+            x += c.originX;
+            y += c.originY;
+            z += c.originZ;
+        }
+    }
+
+    // Whether the chain value (x, y, z) is further than ChainDeviationLimit from the float world difference to the reference position.
+    private static bool ExceedsDeviation(double x, double y, double z, float worldX, float worldY, float worldZ, Vector3 referencePosition)
+    {
+        double dx = x - (worldX - (double)referencePosition.x);
+        double dy = y - (worldY - (double)referencePosition.y);
+        double dz = z - (worldZ - (double)referencePosition.z);
+        return Math.Sqrt(dx * dx + dy * dy + dz * dz) > ChainDeviationLimit;
+    }
+
+    // The origin of a transform below the weapon container in the container's frame (the space of _nodeAffine's weapon nodes), in
+    // double: the nearest table node on its way up (or the container itself) has a current affine, the transforms in between are
+    // composed on top of it from their local TRS. False when the transform is not below the container (nor a weapon-tree node),
+    // is deeper than QueryChain, or a transform in the chain was destroyed.
+    private static bool TryGetWeaponFramePosition(Transform transform, out double x, out double y, out double z)
+    {
+        x = 0;
+        y = 0;
+        z = 0;
+        Transform[] chain = QueryChain;
+        int depth = 0;
+        int node = -1;
+        Transform t = transform;
+        while (t != _weaponRoot)
+        {
+            if (t == null) return false;
+            if (NodeIndex.TryGetValue(t, out int found))
+            {
+                node = found;
+                break;
+            }
+
+            if (depth == chain.Length) return false;
+            chain[depth++] = t;
+            t = t.parent;
+        }
+
+        bool ok = TryComposeWeaponChain(node, depth, out x, out y, out z);
+        Array.Clear(chain, 0, depth);
+        return ok;
+    }
+
+    private static bool TryComposeWeaponChain(int node, int depth, out double x, out double y, out double z)
+    {
+        x = 0;
+        y = 0;
+        z = 0;
+        if (node >= 0)
+        {
+            if (!UpdateNodeChain(node)) return false;
+            int top = node;
+            while (_nodeParent[top] >= 0) top = _nodeParent[top];
+            if (_nodeTransform[top].parent != _weaponRoot) return false;
+        }
+
+        double[] source = _nodeAffine;
+        int sourceOffset = node >= 0 ? node * 12 : -1;
+        double[] pose = QueryPose;
+        int destination = 0;
+        for (int i = depth - 1; i >= 0; i--)
+        {
+            if (!ComposeLocal(QueryChain[i], source, sourceOffset, pose, destination)) return false;
+            source = pose;
+            sourceOffset = destination;
+            destination = 12 - destination;
+        }
+
+        if (sourceOffset < 0) return true;
+        x = source[sourceOffset + 9];
+        y = source[sourceOffset + 10];
+        z = source[sourceOffset + 11];
+        return true;
+    }
+
     private static void LoadLinear(Matrix4x4 m, double[] linear)
     {
         linear[0] = m.m00;
@@ -1169,8 +1363,15 @@ internal static unsafe class ViewmodelCameraRelative
     // Recomputes one node from its local TRS and its parent's (already current) pose. False when the transform was destroyed.
     private static bool UpdateNode(int i)
     {
-        double[] affine = _nodeAffine;
-        Transform transform = _nodeTransform[i];
+        int parent = _nodeParent[i];
+        return ComposeLocal(_nodeTransform[i], _nodeAffine, parent < 0 ? -1 : parent * 12, _nodeAffine, i * 12);
+    }
+
+    // Writes the pose of transform (12 doubles at affine[o]) from its local TRS on top of the parent pose at parentAffine[q]; q < 0:
+    // the parent is the frame root (identity). parentAffine and affine may be the same array, the ranges must not overlap. False
+    // when the transform was destroyed.
+    private static bool ComposeLocal(Transform transform, double[] parentAffine, int q, double[] affine, int o)
+    {
         if (transform == null) return false;
         transform.GetLocalPositionAndRotation(out Vector3 position, out Quaternion rotation);
         Vector3 scale = transform.localScale;
@@ -1188,9 +1389,7 @@ internal static unsafe class ViewmodelCameraRelative
         double l00 = (1 - 2 * (yy + zz)) * scale.x, l01 = 2 * (xy - wz) * scale.y, l02 = 2 * (xz + wy) * scale.z;
         double l10 = 2 * (xy + wz) * scale.x, l11 = (1 - 2 * (xx + zz)) * scale.y, l12 = 2 * (yz - wx) * scale.z;
         double l20 = 2 * (xz - wy) * scale.x, l21 = 2 * (yz + wx) * scale.y, l22 = (1 - 2 * (xx + yy)) * scale.z;
-        int o = i * 12;
-        int parent = _nodeParent[i];
-        if (parent < 0)
+        if (q < 0)
         {
             affine[o] = l00;
             affine[o + 1] = l01;
@@ -1207,10 +1406,9 @@ internal static unsafe class ViewmodelCameraRelative
             return true;
         }
 
-        int q = parent * 12;
-        double a00 = affine[q], a01 = affine[q + 1], a02 = affine[q + 2];
-        double a10 = affine[q + 3], a11 = affine[q + 4], a12 = affine[q + 5];
-        double a20 = affine[q + 6], a21 = affine[q + 7], a22 = affine[q + 8];
+        double a00 = parentAffine[q], a01 = parentAffine[q + 1], a02 = parentAffine[q + 2];
+        double a10 = parentAffine[q + 3], a11 = parentAffine[q + 4], a12 = parentAffine[q + 5];
+        double a20 = parentAffine[q + 6], a21 = parentAffine[q + 7], a22 = parentAffine[q + 8];
         affine[o] = a00 * l00 + a01 * l10 + a02 * l20;
         affine[o + 1] = a00 * l01 + a01 * l11 + a02 * l21;
         affine[o + 2] = a00 * l02 + a01 * l12 + a02 * l22;
@@ -1220,9 +1418,9 @@ internal static unsafe class ViewmodelCameraRelative
         affine[o + 6] = a20 * l00 + a21 * l10 + a22 * l20;
         affine[o + 7] = a20 * l01 + a21 * l11 + a22 * l21;
         affine[o + 8] = a20 * l02 + a21 * l12 + a22 * l22;
-        affine[o + 9] = a00 * position.x + a01 * position.y + a02 * position.z + affine[q + 9];
-        affine[o + 10] = a10 * position.x + a11 * position.y + a12 * position.z + affine[q + 10];
-        affine[o + 11] = a20 * position.x + a21 * position.y + a22 * position.z + affine[q + 11];
+        affine[o + 9] = a00 * position.x + a01 * position.y + a02 * position.z + parentAffine[q + 9];
+        affine[o + 10] = a10 * position.x + a11 * position.y + a12 * position.z + parentAffine[q + 10];
+        affine[o + 11] = a20 * position.x + a21 * position.y + a22 * position.z + parentAffine[q + 11];
         return true;
     }
 
@@ -3344,7 +3542,7 @@ internal static unsafe class ViewmodelCameraRelative
             _syncMaxMetres = _syncLastMetres = _syncMaxRadians = _syncLastRadians = _maxResidualMetres = 0;
         }
 
-        private static Transform PivotOf(OpticCameraManager manager)
+        internal static Transform PivotOf(OpticCameraManager manager)
         {
             OpticComponentUpdater updater = manager.Updater;
             if (updater == null) return null;

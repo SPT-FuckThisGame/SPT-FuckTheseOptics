@@ -191,6 +191,9 @@ internal sealed class OpticLockIntegration : IDisposable
     private bool _opticGeometryValid;
     private bool _maskGeometryValid;
 
+    // The optic's native non-jittered projection at its last lock (with _opticGeometry), for the reticle's own locked projection.
+    private Matrix4x4 _lockedNative;
+
     // Temporal inputs (TAA, DLSS, FSR): optic motion capture and main motion patch.
     private bool _temporal;
     private bool _resolveDisabled;
@@ -416,17 +419,29 @@ internal sealed class OpticLockIntegration : IDisposable
         _retrice = retrice;
         var renderer = retrice.Renderer;
         var commands = _retriceCommandsOf(retrice);
+        float scale = _retriceScaleOf(retrice);
         if (!retrice.CanUpdate || renderer == null || commands == null || _optic.pixelWidth != _size || _optic.pixelHeight != _size ||
-            !EnsureReticleTargets(ReticleTargetSize()))
+            !_opticGeometryValid || !(scale > 0f))
         {
             _reticleFrame = -1;
             return;
         }
 
+        // The locked projection of this optic render, with its disc offset k divided by the shader's _Scale (OpticLockMath.ReticleProjection).
+        OpticLockMath.Origin(_opticGeometry.S0, _size, out int ogx, out int ogy);
+        var projection = OpticLockMath.ReticleProjection(_lockedNative, _opticGeometry.J, _opticGeometry.S0, ogx, ogy, _size, scale);
         var material = _retriceMaterialOf(retrice);
         commands.Clear();
-        commands.SetGlobalFloat(RetriceScaleId, _retriceScaleOf(retrice));
-        commands.SetGlobalMatrix(RetriceProjectionId, GL.GetGPUProjectionMatrix(_optic.nonJitteredProjectionMatrix, true));
+        commands.SetGlobalFloat(RetriceScaleId, scale);
+        commands.SetGlobalMatrix(RetriceProjectionId, GL.GetGPUProjectionMatrix(projection, true));
+        if (!EnsureReticleTargets(ReticleTargetSize()))
+        {
+            // No multisampling at this size: the native draw into the optic RT, with the corrected projection.
+            commands.DrawRenderer(renderer, material, 0, 0);
+            _reticleFrame = -1;
+            return;
+        }
+
         DrawReticleSamples(commands, renderer, material, Color.clear, _reticleBase);
         DrawReticleSamples(commands, renderer, material, Color.white, _reticleCover);
         commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
@@ -1138,10 +1153,11 @@ internal sealed class OpticLockIntegration : IDisposable
         grassVp = grassPrevious = default;
         if (_optic.pixelWidth != _size || _optic.pixelHeight != _size || !ComputeGeometry(out var geometry)) return false;
         _opticGeometry = geometry;
+        _lockedNative = _optic.nonJitteredProjectionMatrix;
         _opticGeometryValid = true;
         if (geometry.Need > _renderNeed) _renderNeed = geometry.Need;
         OpticLockMath.Origin(geometry.S0, _size, out int ogx, out int ogy);
-        var native = _optic.nonJitteredProjectionMatrix;
+        var native = _lockedNative;
         var jittered = _optic.projectionMatrix;
 
         // PPv2 computed the jitter for pixelWidth == size, so the same pixel offset as the main camera's.

@@ -1437,7 +1437,8 @@ internal sealed class OpticLockIntegration : IDisposable
     }
 
     // Main camera, AfterForwardAlpha: re-establish the lens stencil (bit 0) exactly as the native passes 0 and 1,
-    // composite inside it, then write the optic image's motion into the main motion-vector texture. With _mainPrecise the lens is
+    // composite inside it, then write the optic image's motion into the main motion-vector texture inside the same stencil
+    // (the camera's depth-stencil stays bound). With _mainPrecise the lens is
     // drawn from its mesh with the camera-relative model under the camera-relative view (the projection stays the device's own,
     // jittered one) and the camera's view is restored after the composite; the buffer is then valid for one frame only.
     private void RecordMain()
@@ -1460,7 +1461,7 @@ internal sealed class OpticLockIntegration : IDisposable
         if (precise) _mainCommands.SetViewMatrix(_main.worldToCameraMatrix);
         _mainCommands.CopyBuffer(_edgeWrite, _edgeRead);
         if (!_temporal) return;
-        _mainCommands.SetRenderTarget(BuiltinRenderTextureType.MotionVectors);
+        _mainCommands.SetRenderTarget(BuiltinRenderTextureType.MotionVectors, BuiltinRenderTextureType.CameraTarget);
         _mainCommands.DrawProcedural(Matrix4x4.identity, _material, _motionPass, MeshTopology.Triangles, 3);
         _mainCommands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
     }

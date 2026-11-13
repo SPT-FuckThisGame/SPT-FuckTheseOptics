@@ -342,7 +342,9 @@ Shader "Hidden/FuckTheseOptics/OpticLock"
         }
 
         // Main camera, AfterForwardAlpha after the composite, drawn into the main motion-vector texture: the optic
-        // image's motion in main pixels, so TAA/DLSS/FSR reproject the scope content with the right vectors.
+        // image's motion in main pixels, so TAA/DLSS/FSR reproject the scope content with the right vectors. Same lens stencil
+        // (bit 0, from the native passes 0 and 1) as the composite: pixels of the housing, hands or weapon parts in front of
+        // the lens keep their own vectors (the camera depth-stencil is bound with the motion-vector target).
         Pass
         {
             Name "Motion"
@@ -350,6 +352,7 @@ Shader "Hidden/FuckTheseOptics/OpticLock"
             ZWrite Off
             Blend Off
             ColorMask RG
+            Stencil { Ref 1 ReadMask 1 Comp Equal Pass Keep Fail Keep ZFail Keep }
 
             CGPROGRAM
             #pragma target 4.5

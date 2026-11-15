@@ -40,6 +40,11 @@ Conventions (see the shared temporal-capture contract):
     weapon's angular delta (degrees, converted to px with angle * internalHeight/2 * P.m11) plus the relPosD delta projected
     to px (vector sum of the two where possible) is the `screen motion px`; all continuity thresholds are then in px.
     `externalSettings` (e.g. whether FuckThesePhysics' viewmodel interpolation was on) is printed at the top of summary.md.
+  * FSR3 internals (`fsr3_*` textures and the per-frame `fsr3` object, optional; EFT's FSR3 upscaler, not DLSS): reactive mask
+    statistics per region plus PNGs of the masks and |after_alpha - before_alpha|; whether the before/after alpha snapshots
+    match main_color 1:1 or hold a miniature of the frame (scaled by the render/display ratio) at the origin; the dilated
+    MVs against main_motion (scale / sign, and the integer pixel shift that aligns them, per region and around the scope
+    disc); and the frame-to-frame flicker of the upscaled output inside the disc against outside, normalised by gradient.
 Only numpy and the standard library are used.
 """
 import argparse
@@ -223,26 +228,34 @@ class FrameData:
     pass
 
 
+def disc_geometry(frame, h, w):
+    """(distance of every pixel centre from the scope disc centre in main px, mask radius in px), or None without Optic Lock geometry."""
+    ol = frame.get("opticLock")
+    if not (ol and all(k in ol for k in ("s0Main", "jMain", "rMask"))):
+        return None
+    j = np.array(ol["jMain"], dtype=np.float64).reshape(2, 2)
+    det = abs(j[0, 0] * j[1, 1] - j[0, 1] * j[1, 0])
+    if det <= 1e-9:
+        return None
+    jinv = np.linalg.inv(j)
+    scale = math.sqrt(det)
+    xs = (np.arange(w, dtype=np.float32) + 0.5)[None, :] - np.float32(ol["s0Main"][0])
+    ys = (np.arange(h, dtype=np.float32) + 0.5)[:, None] - np.float32(ol["s0Main"][1])
+    cx = np.float32(jinv[0, 0]) * xs + np.float32(jinv[0, 1]) * ys
+    cy = np.float32(jinv[1, 0]) * xs + np.float32(jinv[1, 1]) * ys
+    return np.hypot(cx, cy) * np.float32(scale), float(ol["rMask"]) * scale
+
+
 def region_labels(frame, depth_lin):
     """uint8 label map (world 0, near 1, scope_disc 2, scope_rim 3) in Unity convention."""
     h, w = depth_lin.shape
     labels = np.zeros((h, w), dtype=np.uint8)
     labels[depth_lin < NEAR_METERS] = 1
-    ol = frame.get("opticLock")
-    if ol and all(k in ol for k in ("s0Main", "jMain", "rMask")):
-        j = np.array(ol["jMain"], dtype=np.float64).reshape(2, 2)
-        det = abs(j[0, 0] * j[1, 1] - j[0, 1] * j[1, 0])
-        if det > 1e-9:
-            jinv = np.linalg.inv(j)
-            scale = math.sqrt(det)
-            xs = (np.arange(w, dtype=np.float32) + 0.5)[None, :] - np.float32(ol["s0Main"][0])
-            ys = (np.arange(h, dtype=np.float32) + 0.5)[:, None] - np.float32(ol["s0Main"][1])
-            cx = np.float32(jinv[0, 0]) * xs + np.float32(jinv[0, 1]) * ys
-            cy = np.float32(jinv[1, 0]) * xs + np.float32(jinv[1, 1]) * ys
-            d_px = np.hypot(cx, cy) * np.float32(scale)
-            r_px = float(ol["rMask"]) * scale
-            labels[d_px < r_px - RIM_HALF_WIDTH_PX] = 2
-            labels[np.abs(d_px - r_px) <= RIM_HALF_WIDTH_PX] = 3
+    geo = disc_geometry(frame, h, w)
+    if geo is not None:
+        d_px, r_px = geo
+        labels[d_px < r_px - RIM_HALF_WIDTH_PX] = 2
+        labels[np.abs(d_px - r_px) <= RIM_HALF_WIDTH_PX] = 3
     return labels
 
 
@@ -748,6 +761,641 @@ def check_optic(cap, fd):
         res["status"] = (f"main_motion in the disc differs from optic_motion*n + (og - ogPrev) by "
                          f"{res['medianErrorPx']:.2f} px (median)")
     return res
+
+
+# --------------------------------------------------------------------------------------
+# FSR3 internals (fsr3_* textures and frame.fsr3)
+# --------------------------------------------------------------------------------------
+FSR3_TEXTURES = ("fsr3_color", "fsr3_before_alpha", "fsr3_after_alpha", "fsr3_reactive", "fsr3_dilated_reactive",
+                 "fsr3_dilated_motion", "fsr3_dilated_depth", "fsr3_prepared_color", "fsr3_lock_status", "fsr3_upscaled")
+FSR3_MV_SEARCH_PX = 32        # integer shifts tried between fsr3_dilated_motion and main_motion (+- this many px)
+FSR3_MV_SURROUND_PX = 48      # the scope_surround region reaches this far past the disc radius
+FSR3_MV_MIN_PIXELS = 400      # fewer masked pixels than this -> inconclusive
+FSR3_MV_MIN_STD_PX = 0.01     # std of the main MV magnitude in a region below this -> no structure to align on
+FSR3_MV_MIN_CORR = 0.5        # best normalised correlation below this -> no structural match
+FSR3_MV_ALIGNED_PX = 1        # best shift within this many px on both axes counts as aligned
+FSR3_MV_ZERO_TIE = 0.01       # a best correlation within this of the zero-shift one is reported as zero shift
+FSR3_ALIGN_MIN_CORR = 0.6     # snapshot hypotheses: best correlation below this -> neither matches
+FSR3_ALIGN_MARGIN = 0.05      # the winning hypothesis must lead by this much
+FSR3_REACTIVE_ON = 0.5        # a mask value above this counts as reactive
+ALPHA_DIFF_VIS = 10.0         # |after - before| (tonemapped luminance) is white at 1 / ALPHA_DIFF_VIS
+FLICKER_VIS = 10.0            # |dL| between consecutive upscaled frames is white at 1 / FLICKER_VIS
+FSR3_TABLE_MAX_ROWS = 40      # per-frame / per-pair rows listed in summary.md (the full series is in summary.json)
+
+
+class Fsr3Frame:
+    """Per-frame FSR3 result: `info` (serialisable) plus the luminance planes kept for the next frame's stability pair."""
+
+
+def has_fsr3(frame):
+    return bool(frame.get("fsr3")) or any(Capture.texture_info(frame, n) is not None for n in FSR3_TEXTURES)
+
+
+def _finite(x):
+    return x is not None and math.isfinite(x)
+
+
+def _finite_median(vals):
+    vals = [v for v in vals if _finite(v)]
+    return float(np.median(vals)) if vals else None
+
+
+def _gray_rgb(v01):
+    g = to_u8(np.clip(np.nan_to_num(v01, nan=0.0), 0.0, 1.0))
+    return np.repeat(g[..., None], 3, axis=2)
+
+
+def area_downscale(arr, h, w):
+    """Box-filter resize of (h0, w0, ...) down to (h, w, ...)."""
+    h0, w0 = arr.shape[:2]
+    if (h0, w0) == (h, w):
+        return arr
+    re = (np.arange(h + 1) * h0) // h
+    ce = (np.arange(w + 1) * w0) // w
+    a = np.add.reduceat(arr.astype(np.float64), re[:-1], axis=0)
+    a = np.add.reduceat(a, ce[:-1], axis=1)
+    cnt = (np.diff(re)[:, None] * np.diff(ce)[None, :]).astype(np.float64)
+    return (a / cnt.reshape(cnt.shape + (1,) * (arr.ndim - 2))).astype(np.float32)
+
+
+def fsr3_miniature_scale(frame):
+    """((sx, sy), source): the scale of the frame inside an output-sized target sampled over its full UV range."""
+    m = frame.get("fsr3") or {}
+    rs, ds = m.get("renderSize"), m.get("displaySize")
+    if isinstance(rs, (list, tuple)) and isinstance(ds, (list, tuple)) and len(rs) == 2 and len(ds) == 2 and ds[0] and ds[1]:
+        return (rs[0] / ds[0], rs[1] / ds[1]), "fsr3.renderSize / displaySize"
+    r = frame.get("ssRatio")
+    if r:
+        return (float(r), float(r)), "frame ssRatio"
+    return (1.0, 1.0), "none (1:1)"
+
+
+def snapshot_alignment(ref, snap, ss):
+    """Does `snap` match `ref` 1:1, or hold a miniature of it (scale ss, anchored at the origin = row 0 / column 0)?
+    ref, snap: (h, w) tonemapped luminance on the same grid. Correlations are Pearson; the miniature hypothesis compares the
+    snapshot's lower-left (wm, hm) crop with a box-filtered copy of ref."""
+    h, w = ref.shape
+    hm, wm = int(round(h * ss[1])), int(round(w * ss[0]))
+    res = {"correlation1to1": _corr(ref, snap), "medianAbsDiff1to1": float(np.median(np.abs(ref - snap))),
+           "miniatureSize": [wm, hm], "correlationMiniature": float("nan"), "medianAbsDiffMiniature": float("nan"),
+           "meanInsideMiniature": float("nan"), "meanOutsideMiniature": float("nan"), "snapshotStd": float(snap.std())}
+    if 8 <= hm < h - 1 and 8 <= wm < w - 1:
+        crop = snap[:hm, :wm]
+        small = area_downscale(ref, hm, wm)
+        res["correlationMiniature"] = _corr(small, crop)
+        res["medianAbsDiffMiniature"] = float(np.median(np.abs(small - crop)))
+        res["meanInsideMiniature"] = float(crop.mean())
+        res["meanOutsideMiniature"] = float((snap.sum(dtype=np.float64) - crop.sum(dtype=np.float64)) / (h * w - hm * wm))
+    c1, cm = nan0(res["correlation1to1"]), nan0(res["correlationMiniature"])
+    if res["snapshotStd"] < 1e-6:
+        res["winner"] = "constant snapshot"
+    elif max(c1, cm) < FSR3_ALIGN_MIN_CORR:
+        res["winner"] = "neither"
+    elif c1 >= cm + FSR3_ALIGN_MARGIN:
+        res["winner"] = "1:1"
+    elif cm >= c1 + FSR3_ALIGN_MARGIN:
+        res["winner"] = "miniature"
+    else:
+        res["winner"] = "ambiguous"
+    return res
+
+
+def region_plane_stats(masks, planes):
+    """Per region: pixel count and, per plane (array, threshold or None), the mean and the fraction above the threshold."""
+    out = {}
+    nan = float("nan")
+    for rname, mask in masks.items():
+        n = int(mask.sum())
+        r = {"pixels": n}
+        for key, (arr, thr) in planes.items():
+            v = arr[mask] if n else None
+            r[key + "Mean"] = float(v.mean()) if n else nan
+            r[key + "Frac"] = float((v > thr).mean()) if n and thr is not None else nan
+        out[rname] = r
+    return out
+
+
+def masked_shift_search(m, d, mask, radius):
+    """Normalised cross-correlation of m(x) with d(x + s) over the masked pixels for every integer s in +-radius (FFT).
+    The mask must keep x + s inside the image. Returns the best shift (sx, sy; array axes: +x right, +y up in Unity row
+    order) and correlations; inconclusive when either image has no structure under the mask."""
+    n = int(mask.sum())
+    out = {"pixels": n}
+    if n < FSR3_MV_MIN_PIXELS:
+        out["status"] = f"inconclusive (region has {n} usable pixels)"
+        return out
+    mk = mask.astype(np.float64)
+    mm = m * mk
+    sm = float(mm.sum())
+    var_m = float((m * mm).sum()) - sm * sm / n
+    std_m = math.sqrt(max(var_m, 0.0) / n)
+    out["meanMainMagnitudePx"] = sm / n
+    out["stdMainMagnitudePx"] = std_m
+    if std_m < FSR3_MV_MIN_STD_PX:
+        out["status"] = f"inconclusive (main MV magnitude has no structure here: std {std_m:.4f} px)"
+        return out
+    h, w = m.shape
+    fm, fmm = np.fft.rfft2(mk), np.fft.rfft2(mm)
+    fd, fd2 = np.fft.rfft2(d), np.fft.rfft2(d * d)
+
+    def cc(fa, fb):
+        return np.fft.irfft2(np.conj(fa) * fb, s=(h, w))
+
+    sd, sd2, smd = cc(fm, fd), cc(fm, fd2), cc(fmm, fd)
+    var_d = sd2 - sd * sd / n
+    with np.errstate(all="ignore"):
+        ncc = (smd - sm * sd / n) / np.sqrt(var_m * var_d)
+    ncc[~(var_d > 1e-9 * np.maximum(sd2, 1e-30))] = np.nan
+    r = int(min(radius, (min(h, w) - 1) // 2))
+    win = np.roll(ncc, (r, r), axis=(0, 1))[:2 * r + 1, :2 * r + 1]
+    if not np.isfinite(win).any():
+        out["status"] = "inconclusive (dilated MV magnitude has no structure under the mask)"
+        return out
+    iy, ix = divmod(int(np.nanargmax(win)), 2 * r + 1)
+    best, zero = float(win[iy, ix]), float(win[r, r])
+    sx, sy = ix - r, iy - r
+    if np.isfinite(zero) and best - zero < FSR3_MV_ZERO_TIE:
+        sx, sy = 0, 0
+    out.update({"status": "ok", "bestShiftPx": [sx, sy], "bestCorr": best, "zeroShiftCorr": zero, "searchRadiusPx": r})
+    if best < FSR3_MV_MIN_CORR:
+        out["verdict"] = f"no structural match (best corr {best:.2f} at ({sx:+d}, {sy:+d}), {zero:.2f} at zero)"
+    elif abs(sx) <= FSR3_MV_ALIGNED_PX and abs(sy) <= FSR3_MV_ALIGNED_PX:
+        out["verdict"] = f"aligned (best shift ({sx:+d}, {sy:+d}) px, corr {best:.2f}, {zero:.2f} at zero)"
+    else:
+        words = [f"{abs(sx)} px {'left' if sx < 0 else 'right'}" if sx else "", f"{abs(sy)} px {'up' if sy > 0 else 'down'}" if sy else ""]
+        out["verdict"] = (f"dilated MVs displaced by ({sx:+d}, {sy:+d}) px = {', '.join(t for t in words if t)} of main_motion "
+                          f"(corr {best:.2f}, {zero:.2f} at zero)")
+    return out
+
+
+def fsr3_motion_check(fd, dil, ss):
+    """fsr3_dilated_motion against main_motion: scale / sign (whole frame and per region), the integer shift that aligns the
+    MV magnitudes (dilated(x + s) ~ main(x)) per region and around the disc, and the miniature hypothesis for the MV image."""
+    h, w = fd.shape
+    res = {"sizeDilated": [int(dil.shape[1]), int(dil.shape[0])]}
+    scale = check_dlss_motion(fd.mv, dil)
+    res["scale"] = scale
+    flip = bool(scale.get("rowFlipDetected"))
+    d = np.nan_to_num(fit_size(dil[..., :2], h, w), nan=0.0, posinf=0.0, neginf=0.0)
+    if flip:
+        d = d[::-1]
+    mag_main = np.hypot(fd.mv[..., 0] * w, fd.mv[..., 1] * h).astype(np.float64)
+    mag_dil = np.hypot(d[..., 0], d[..., 1]).astype(np.float64)
+    moving = mag_main > MOVING_PX
+
+    slopes = {}
+    for rid, name in enumerate(REGION_NAMES):
+        sel = (fd.labels == rid) & moving
+        n = int(sel.sum())
+        if n < 50:
+            slopes[name] = {"pixels": n, "status": "inconclusive (too little motion)"}
+            continue
+        m, a = fd.mv[sel].astype(np.float64), d[sel].astype(np.float64)
+        slope = [float((a[:, i] * m[:, i]).sum() / max(float((m[:, i] ** 2).sum()), 1e-30)) for i in range(2)]
+        slopes[name] = {"pixels": n, "status": "ok", "slope": slope,
+                        "correlation": [_corr(a[:, i], m[:, i]) for i in range(2)],
+                        "scaleX": describe_scale(slope[0], w), "scaleY": describe_scale(slope[1], h)}
+    res["slopes"] = slopes
+
+    r = FSR3_MV_SEARCH_PX
+    interior = np.zeros((h, w), dtype=bool)
+    interior[r:h - r, r:w - r] = True
+    masks = {"near": fd.labels == 1, "world": fd.labels == 0, "all": np.ones((h, w), dtype=bool)}
+    geo = disc_geometry(fd.frame, h, w)
+    if geo is not None:
+        masks = {"scope_surround": geo[0] < geo[1] + FSR3_MV_SURROUND_PX, **masks}
+    res["offsets"] = {name: masked_shift_search(mag_main, mag_dil, mask & interior, r) for name, mask in masks.items()}
+    if geo is None:
+        res["offsets"]["scope_surround"] = {"pixels": 0, "status": "inconclusive (no Optic Lock disc in this frame)"}
+    res["alignment"] = snapshot_alignment(mag_main.astype(np.float32), mag_dil.astype(np.float32), ss)
+    return res
+
+
+def flicker_stats(lum_cur, lum_prev, labels):
+    """Mean |dL| between consecutive frames, mean gradient magnitude of the current frame and their quotient, per region
+    (disc, rim, near, world) and for `outside` (world + near). Returns (stats, |dL| plane)."""
+    diff = np.abs(lum_cur - lum_prev)
+    gy, gx = np.gradient(lum_cur)
+    grad = np.hypot(gx, gy)
+    groups = {name: labels == REGION_NAMES.index(name) for name in REPORT_ORDER}
+    groups["outside"] = labels <= 1
+    nan = float("nan")
+    out = {}
+    for name, mask in groups.items():
+        n = int(mask.sum())
+        md = float(diff[mask].mean()) if n else nan
+        mg = float(grad[mask].mean()) if n else nan
+        out[name] = {"pixels": n, "meanAbsDL": md, "meanGrad": mg, "normalised": md / mg if n and mg > 1e-9 else nan}
+    return out, diff
+
+
+def flicker_ratio(regions):
+    """(normalised, raw) flicker of the disc divided by that of the outside."""
+    d, o = regions["scope_disc"], regions["outside"]
+    norm = d["normalised"] / o["normalised"] if _finite(d["normalised"]) and _finite(o["normalised"]) and o["normalised"] > 1e-12 else float("nan")
+    raw = d["meanAbsDL"] / o["meanAbsDL"] if _finite(d["meanAbsDL"]) and _finite(o["meanAbsDL"]) and o["meanAbsDL"] > 1e-12 else float("nan")
+    return norm, raw
+
+
+def _flicker_image(diff, labels):
+    out = _gray_rgb(diff * FLICKER_VIS)
+    e = outlines(labels)
+    for rid, rgb in OUTLINE_RGB.items():
+        out[e & (labels == rid)] = rgb
+    return out
+
+
+def analyze_fsr3_frame(cap, fd, out_dir):
+    """All single-frame FSR3 checks of one frame. Returns an Fsr3Frame (`info` is the serialisable result)."""
+    frame = fd.frame
+    h, w = fd.shape
+    meta = frame.get("fsr3")
+    ss, ss_source = fsr3_miniature_scale(frame)
+    tag = f"fsr3_f{fd.index:03d}"
+    thr = float((meta or {}).get("reactiveThreshold") or (0.05 if frame.get("opticLock") else 0.2))
+    info = {"frame": fd.index, "fsr3": meta, "notes": frame.get("notes"), "frameJitterPixels": frame.get("jitterPixels"),
+            "miniatureScale": [ss[0], ss[1]], "miniatureScaleSource": ss_source, "reactiveThreshold": thr,
+            "textures": {}, "alignment": {}, "images": []}
+    for n in FSR3_TEXTURES:
+        ti = Capture.texture_info(frame, n)
+        if ti is not None:
+            info["textures"][n] = [int(ti["width"]), int(ti["height"]), int(ti["channels"])]
+
+    def image(name, rgb):
+        fname = f"{tag}_{name}.png"
+        write_png(os.path.join(out_dir, fname), rgb)
+        info["images"].append(fname)
+
+    planes = {}
+    reactive = cap.load(frame, "fsr3_reactive")
+    if reactive is not None:
+        r = fit_size(reactive, h, w)[..., 0]
+        planes["reactive"] = (r, FSR3_REACTIVE_ON)
+        info["reactiveMiniature"] = reactive_miniature_share(r, ss)
+        image("reactive", _gray_rgb(r))
+    dreact = cap.load(frame, "fsr3_dilated_reactive")
+    if dreact is not None:
+        dr = fit_size(dreact, h, w)
+        for c in range(min(2, dr.shape[2])):
+            planes[f"dilatedReactive{c}"] = (dr[..., c], FSR3_REACTIVE_ON)
+            image(f"dilated_reactive_ch{c}", _gray_rgb(dr[..., c]))
+    before, after = cap.load(frame, "fsr3_before_alpha"), cap.load(frame, "fsr3_after_alpha")
+    if before is not None and after is not None:
+        b, a = fit_size(before, h, w), fit_size(after, h, w)
+        dl = np.abs(np.nan_to_num(tonemapped_luminance(a)) - np.nan_to_num(tonemapped_luminance(b)))
+        planes["alphaLumDiff"] = (dl, None)
+        planes["alphaMaxDelta"] = (np.abs(np.nan_to_num(a[..., :3]) - np.nan_to_num(b[..., :3])).max(axis=2), thr)
+        image("alpha_diff", _gray_rgb(dl * ALPHA_DIFF_VIS))
+    masks = {name: fd.labels == REGION_NAMES.index(name) for name in REPORT_ORDER}
+    info["regions"] = region_plane_stats(masks, planes)
+
+    ref = fd.lum
+    color = cap.load(frame, "fsr3_color")
+    for key, arr in (("afterAlpha", after), ("beforeAlpha", before), ("color", color)):
+        if arr is not None:
+            info["alignment"][key] = snapshot_alignment(ref, np.nan_to_num(tonemapped_luminance(fit_size(arr, h, w))), ss)
+    if color is not None:
+        info["colorCheck"] = check_dlss_color(fd.color, color)
+    prepared = cap.load(frame, "fsr3_prepared_color")
+    if prepared is not None:
+        info["preparedColorCheck"] = check_dlss_color(fd.color, prepared)
+    ddepth = cap.load(frame, "fsr3_dilated_depth")
+    if ddepth is not None:
+        info["dilatedDepthCheck"] = check_dlss_depth(fd.depth_raw, ddepth)
+    dmotion = cap.load(frame, "fsr3_dilated_motion")
+    if dmotion is not None:
+        info["motion"] = fsr3_motion_check(fd, dmotion, ss)
+        info["alignment"]["dilatedMotion"] = info["motion"].pop("alignment")
+    lock = cap.load(frame, "fsr3_lock_status")
+    if lock is not None:
+        lab = fit_size(fd.labels, lock.shape[0], lock.shape[1])
+        info["lockStatus"] = {}
+        for name in REPORT_ORDER:
+            sel = lab == REGION_NAMES.index(name)
+            info["lockStatus"][name] = {"pixels": int(sel.sum()),
+                                        **{f"ch{c}Mean": float(lock[..., c][sel].mean()) if sel.any() else float("nan")
+                                           for c in range(min(2, lock.shape[2]))}}
+
+    f3 = Fsr3Frame()
+    f3.info = info
+    f3.index = fd.index
+    f3.planes = {}
+    for key, name in (("upscaled", "fsr3_upscaled"), ("outputHdr", "output_hdr")):
+        arr = cap.load(frame, name)
+        if arr is None:
+            continue
+        lum = np.nan_to_num(tonemapped_luminance(arr))
+        f3.planes[key] = (lum, fit_size(fd.labels, lum.shape[0], lum.shape[1]))
+        info["textures"].setdefault(name, [int(arr.shape[1]), int(arr.shape[0]), int(arr.shape[2])])
+    return f3
+
+
+def reactive_miniature_share(reactive, ss):
+    """Share of the reactive mask's total value that lies inside the origin-anchored miniature rectangle, and its area share."""
+    h, w = reactive.shape
+    hm, wm = int(round(h * ss[1])), int(round(w * ss[0]))
+    total = float(reactive.sum(dtype=np.float64))
+    inside = float(reactive[:hm, :wm].sum(dtype=np.float64))
+    return {"rectSize": [wm, hm], "shareInside": inside / total if total > 0 else float("nan"), "areaShare": hm * wm / (h * w)}
+
+
+def fsr3_pair(prev, cur, out_dir):
+    """Frame-to-frame stability of the upscaled output and of output_hdr, disc against outside."""
+    res = {"prev": prev.index, "cur": cur.index, "images": []}
+    for key, tagname in (("upscaled", "fsr3_upscaled"), ("outputHdr", "output_hdr")):
+        if key not in prev.planes or key not in cur.planes:
+            continue
+        lp, _ = prev.planes[key]
+        lc, labels = cur.planes[key]
+        if lp.shape != lc.shape:
+            continue
+        stats, diff = flicker_stats(lc, lp, labels)
+        norm, raw = flicker_ratio(stats)
+        res[key] = {"size": [int(lc.shape[1]), int(lc.shape[0])], "regions": stats, "ratioNormalised": norm, "ratioRaw": raw}
+        fname = f"fsr3_pair{prev.index:03d}-{cur.index:03d}_{tagname}_dl.png"
+        write_png(os.path.join(out_dir, fname), _flicker_image(diff, labels))
+        res["images"].append(fname)
+    return res if len(res) > 3 else None
+
+
+def _counts(values):
+    out = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return out
+
+
+def _top(counts):
+    return max(counts, key=counts.get) if counts else None
+
+
+def summarize_fsr3(frames, pairs):
+    """Aggregate the per-frame / per-pair FSR3 results; {"present": False} when no frame carried FSR3 data."""
+    if not frames:
+        return {"present": False}
+    agg = {"present": True, "frames": frames, "pairs": pairs}
+
+    keys = sorted({k for f in frames for r in (f.get("regions") or {}).values() for k in r if k != "pixels"})
+    regions = {}
+    for name in REPORT_ORDER:
+        rows = [f["regions"][name] for f in frames if name in (f.get("regions") or {})]
+        entry = {"pixels": _finite_median([r["pixels"] for r in rows])}
+        for k in keys:
+            num = sum(r[k] * r["pixels"] for r in rows if k in r and _finite(r[k]) and r["pixels"])
+            den = sum(r["pixels"] for r in rows if k in r and _finite(r[k]) and r["pixels"])
+            entry[k] = num / den if den else float("nan")
+        regions[name] = entry
+    agg["regions"] = regions
+
+    align = {}
+    for key in sorted({k for f in frames for k in f["alignment"]}):
+        rows = [f["alignment"][key] for f in frames if key in f["alignment"]]
+        winners = _counts([r["winner"] for r in rows])
+        align[key] = {"frames": len(rows), "medianCorr1to1": _finite_median([r["correlation1to1"] for r in rows]),
+                      "medianCorrMiniature": _finite_median([r["correlationMiniature"] for r in rows]),
+                      "winners": winners, "verdict": _top(winners)}
+    agg["alignment"] = align
+    shares = [f["reactiveMiniature"] for f in frames if "reactiveMiniature" in f]
+    agg["reactiveMiniature"] = ({"medianShareInside": _finite_median([s["shareInside"] for s in shares]),
+                                 "areaShare": shares[0]["areaShare"], "rectSize": shares[0]["rectSize"]} if shares else None)
+
+    checks = {}
+    for key in ("colorCheck", "preparedColorCheck", "dilatedDepthCheck"):
+        rows = [f[key] for f in frames if key in f]
+        if rows:
+            st = _counts([r["status"] for r in rows])
+            checks[key] = {"frames": len(rows), "statuses": st, "verdict": _top(st),
+                           "medianCorrelation": _finite_median([r["correlation"] for r in rows])}
+    agg["checks"] = checks
+
+    motion = [f["motion"] for f in frames if "motion" in f]
+    mv = {"frames": len(motion)}
+    if motion:
+        scales = [m["scale"] for m in motion]
+        mv["scaleStatuses"] = _counts([m.get("status", "n/a") for m in scales])
+        mv["rowFlipFrames"] = sum(1 for m in scales if m.get("rowFlipDetected"))
+        mv["slopes"] = {}
+        for name in REPORT_ORDER:
+            rows = [m["slopes"][name] for m in motion if m["slopes"][name].get("status") == "ok"]
+            if rows:
+                sx, sy = [_finite_median([r["slope"][i] for r in rows]) for i in range(2)]
+                dims = motion[0]["scale"].get("sizeMain") or [1, 1]
+                mv["slopes"][name] = {"frames": len(rows), "slope": [sx, sy], "scaleX": describe_scale(sx, dims[0]),
+                                      "scaleY": describe_scale(sy, dims[1]),
+                                      "medianCorr": [_finite_median([r["correlation"][i] for r in rows]) for i in range(2)]}
+            else:
+                mv["slopes"][name] = {"frames": 0}
+        mv["offsets"] = {}
+        for name in ("scope_surround", "near", "world", "all"):
+            rows = [m["offsets"][name] for m in motion if m["offsets"].get(name, {}).get("status") == "ok"]
+            conclusive = [r for r in rows if r["bestCorr"] >= FSR3_MV_MIN_CORR]
+            entry = {"frames": len(motion), "framesWithStructure": len(rows), "framesMatched": len(conclusive)}
+            if conclusive:
+                shifts = [tuple(r["bestShiftPx"]) for r in conclusive]
+                entry.update({"medianShiftPx": [_finite_median([s[0] for s in shifts]), _finite_median([s[1] for s in shifts])],
+                              "shiftCounts": {f"({s[0]:+d}, {s[1]:+d})": c for s, c in _counts(shifts).items()},
+                              "medianBestCorr": _finite_median([r["bestCorr"] for r in conclusive]),
+                              "medianZeroShiftCorr": _finite_median([r["zeroShiftCorr"] for r in conclusive])})
+                sx, sy = entry["medianShiftPx"]
+                entry["verdict"] = (f"aligned (median shift ({sx:+.0f}, {sy:+.0f}) px)" if abs(sx) <= FSR3_MV_ALIGNED_PX
+                                    and abs(sy) <= FSR3_MV_ALIGNED_PX else
+                                    f"dilated MVs displaced by ({sx:+.0f}, {sy:+.0f}) px (negative x = left, positive y = up)")
+            elif rows:
+                entry["verdict"] = f"no structural match (best corr below {FSR3_MV_MIN_CORR})"
+            else:
+                entry["verdict"] = "inconclusive (no MV structure under the mask)"
+            mv["offsets"][name] = entry
+    agg["motion"] = mv
+
+    stability = {}
+    for key in ("upscaled", "outputHdr"):
+        rows = [p[key] for p in pairs if key in p]
+        if not rows:
+            continue
+        regs = {}
+        for name in list(REPORT_ORDER) + ["outside"]:
+            parts = [r["regions"][name] for r in rows if r["regions"][name]["pixels"] and _finite(r["regions"][name]["meanAbsDL"])
+                     and _finite(r["regions"][name]["meanGrad"])]
+            n = sum(p["pixels"] for p in parts)
+            md = sum(p["meanAbsDL"] * p["pixels"] for p in parts) / n if n else float("nan")
+            mg = sum(p["meanGrad"] * p["pixels"] for p in parts) / n if n else float("nan")
+            regs[name] = {"pixels": n / len(rows), "meanAbsDL": md, "meanGrad": mg, "normalised": md / mg if n and mg > 1e-9 else float("nan")}
+        norm, raw = flicker_ratio(regs)
+        stability[key] = {"pairs": len(rows), "size": rows[0]["size"], "regions": regs, "ratioNormalised": norm, "ratioRaw": raw,
+                          "medianPairRatioNormalised": _finite_median([r["ratioNormalised"] for r in rows])}
+    agg["stability"] = stability
+    return agg
+
+
+def _list_str(v, digits=3):
+    if not isinstance(v, (list, tuple)):
+        return "n/a"
+    return "(" + ", ".join(fmt(float(x), digits) if isinstance(x, float) else str(x) for x in v) + ")"
+
+
+def _truncate_note(rows):
+    return [f"(first {FSR3_TABLE_MAX_ROWS} of {len(rows)} listed; the rest is in summary.json)"] if len(rows) > FSR3_TABLE_MAX_ROWS else []
+
+
+def fsr3_markdown(f):
+    frames, pairs = f["frames"], f["pairs"]
+    L = ["", "## FSR3 internals (fsr3_* textures)", "",
+         f"{len(frames)} frames carry FSR3 data, {len(pairs)} consecutive pairs analysed. Render-size textures are read on the main "
+         "pixel grid (same size as `main_*`), display-size ones are mapped with the main-grid region labels scaled "
+         "(nearest neighbour). Per-frame detail and the PNGs (`fsr3_f*_*.png`, `fsr3_pair*_dl.png`) are next to this file.", ""]
+
+    L += ["### Frame object (`fsr3`)", "",
+          "| frame | renderSize | displaySize | jitter (fsr3, = -arg) | frame jitterPixels | jitterPhaseCount | opticOrCollimator | "
+          "reactiveThreshold | externalCommandBuffer | frameNum | notes |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for fr in frames[:FSR3_TABLE_MAX_ROWS]:
+        m = fr.get("fsr3") or {}
+        note = (fr.get("notes") or "").replace("|", "/")
+        L.append(f"| {fr['frame']} | {_list_str(m.get('renderSize'))} | {_list_str(m.get('displaySize'))} | "
+                 f"{_list_str(m.get('jitter'), 4)} | {_list_str(fr.get('frameJitterPixels'), 4)} | {m.get('jitterPhaseCount', 'n/a')} | "
+                 f"{m.get('opticOrCollimator', 'n/a')} | {m.get('reactiveThreshold', 'n/a')} | {m.get('externalCommandBuffer', 'n/a')} | "
+                 f"{m.get('frameNum', 'n/a')} | {note or '-'} |" if m else
+                 f"| {fr['frame']} | n/a (no `fsr3` object) | | | {_list_str(fr.get('frameJitterPixels'), 4)} | | | | | | {note or '-'} |")
+    L += _truncate_note(frames)
+
+    L += ["", "### Reactive masks per region (pixel-weighted mean over all frames)", "",
+          "| region | pixels | reactive mean | reactive > 0.5 | dilated ch0 mean | ch0 > 0.5 | dilated ch1 mean | ch1 > 0.5 | "
+          "mean abs(after - before) tonemapped lum | max-channel delta > threshold |", "|---|---|---|---|---|---|---|---|---|---|"]
+
+    def reactive_row(label, r):
+        return (f"| {label} | {fmt(r.get('pixels'), 0)} | {fmt(r.get('reactiveMean'), 3)} | {fmt(r.get('reactiveFrac'), 3)} | "
+                f"{fmt(r.get('dilatedReactive0Mean'), 3)} | {fmt(r.get('dilatedReactive0Frac'), 3)} | "
+                f"{fmt(r.get('dilatedReactive1Mean'), 3)} | {fmt(r.get('dilatedReactive1Frac'), 3)} | "
+                f"{fmt(r.get('alphaLumDiffMean'), 4)} | {fmt(r.get('alphaMaxDeltaFrac'), 3)} |")
+
+    for name in REPORT_ORDER:
+        L.append(reactive_row(name, f["regions"][name]))
+    L += ["", "Per frame:", "", "| frame | region | pixels | reactive mean | reactive > 0.5 | dilated ch0 mean | ch0 > 0.5 | ch1 mean | "
+          "ch1 > 0.5 | abs(after - before) lum | delta > thr |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for fr in frames[:FSR3_TABLE_MAX_ROWS]:
+        for name in REPORT_ORDER:
+            r = (fr.get("regions") or {}).get(name)
+            if r:
+                L.append(reactive_row(f"{fr['frame']} | {name}", r))
+    L += _truncate_note(frames)
+
+    L += ["", "### Snapshot alignment: 1:1 or miniature at the origin?", "",
+          "Pearson correlation of tonemapped luminance against `main_color` (`dilatedMotion`: MV magnitude against `main_motion`). "
+          "The miniature hypothesis compares the snapshot's lower-left crop (frame scaled by renderSize / displaySize, or ssRatio) "
+          "with a box-filtered `main_color`. Winner needs a correlation of at least "
+          f"{FSR3_ALIGN_MIN_CORR} and a lead of {FSR3_ALIGN_MARGIN}.", "",
+          "| texture | frames | median corr 1:1 | median corr miniature | winners | verdict |", "|---|---|---|---|---|---|"]
+    for key, a in f["alignment"].items():
+        L.append(f"| {key} | {a['frames']} | {fmt(a['medianCorr1to1'], 4)} | {fmt(a['medianCorrMiniature'], 4)} | {a['winners']} | **{a['verdict']}** |")
+    rm = f.get("reactiveMiniature")
+    if rm:
+        L.append("")
+        L.append(f"- `fsr3_reactive`: median {fmt(rm['medianShareInside'], 3)} of the mask's total lies inside the {rm['rectSize'][0]}x{rm['rectSize'][1]} "
+                 f"origin rectangle that holds {fmt(rm['areaShare'], 3)} of the area (a miniature-driven mask would put nearly all of it there).")
+    L += ["", "Per frame:", "", "| frame | texture | corr 1:1 | corr miniature (size) | mean inside / outside miniature | winner |", "|---|---|---|---|---|---|"]
+    for fr in frames[:FSR3_TABLE_MAX_ROWS]:
+        for key, a in fr["alignment"].items():
+            L.append(f"| {fr['frame']} | {key} | {fmt(a['correlation1to1'], 4)} | {fmt(a['correlationMiniature'], 4)} "
+                     f"({a['miniatureSize'][0]}x{a['miniatureSize'][1]}) | {fmt(a['meanInsideMiniature'], 4)} / {fmt(a['meanOutsideMiniature'], 4)} | {a['winner']} |")
+    L += _truncate_note(frames)
+
+    L += ["", "### Colour and depth inputs against main_*", "",
+          "| frame | fsr3_color vs main_color | fsr3_prepared_color vs main_color | fsr3_dilated_depth vs main_depth |", "|---|---|---|---|"]
+
+    def check_cell(c, depth=False):
+        if not c:
+            return "n/a"
+        extra = f"slope {fmt(c.get('slope'), 3)}" if depth else f"mean ratio {fmt(c.get('meanRatioDlssOverMain'), 3)}"
+        return f"{c['status']} (flip {c.get('rowFlipDetected')}, corr {fmt(c.get('correlation'), 4)}, {extra})"
+
+    for fr in frames[:FSR3_TABLE_MAX_ROWS]:
+        L.append(f"| {fr['frame']} | {check_cell(fr.get('colorCheck'))} | {check_cell(fr.get('preparedColorCheck'))} | "
+                 f"{check_cell(fr.get('dilatedDepthCheck'), True)} |")
+    L += _truncate_note(frames)
+    if any("lockStatus" in fr for fr in frames):
+        L += ["", "Lock status (display size, mean per region, ch0 / ch1), first frame with it:", ""]
+        ls = next(fr["lockStatus"] for fr in frames if "lockStatus" in fr)
+        L += ["| region | ch0 | ch1 |", "|---|---|---|"]
+        for name in REPORT_ORDER:
+            L.append(f"| {name} | {fmt(ls[name].get('ch0Mean'), 4)} | {fmt(ls[name].get('ch1Mean'), 4)} |")
+
+    mv = f["motion"]
+    L += ["", "### Dilated motion vectors against main_motion", ""]
+    if not mv["frames"]:
+        L.append("No fsr3_dilated_motion textures in this capture.")
+    else:
+        L += [f"Scale / sign (EFT feeds `fMotionVectorScale = (-1, -1)`), whole frame over moving pixels: {mv['scaleStatuses']}; "
+              f"row flip detected in {mv['rowFlipFrames']} of {mv['frames']} frames.", "",
+              "| region | frames | slope x, y (dilated = slope * main) | corr xx, yy | scale |", "|---|---|---|---|---|"]
+        for name in REPORT_ORDER:
+            s = mv["slopes"][name]
+            if not s["frames"]:
+                L.append(f"| {name} | 0 | inconclusive (too little motion) | | |")
+            else:
+                L.append(f"| {name} | {s['frames']} | {fmt(s['slope'][0], 4)}, {fmt(s['slope'][1], 4)} | "
+                         f"{fmt(s['medianCorr'][0], 3)}, {fmt(s['medianCorr'][1], 3)} | "
+                         f"{s['scaleX']} / {s['scaleY']} |")
+        L += ["", f"Spatial offset: integer shift s in +-{FSR3_MV_SEARCH_PX} px with `dilated(x + s) ~ main_motion(x)` maximising the normalised "
+              "correlation of the MV magnitudes (negative x = dilated MVs sit to the LEFT of the main ones, positive y = up). "
+              f"`scope_surround` = the disc plus {FSR3_MV_SURROUND_PX} px around it, so the disc edge supplies structure; regions "
+              "are cut back by the search radius at the image border.", "",
+              "| region | frames (structure / matched / total) | median shift x, y | shift counts | median corr best / at zero | verdict |",
+              "|---|---|---|---|---|---|"]
+        for name in ("scope_surround", "near", "world", "all"):
+            o = mv["offsets"][name]
+            sh = o.get("medianShiftPx") or [None, None]
+            L.append(f"| {name} | {o['framesWithStructure']} / {o['framesMatched']} / {o['frames']} | {fmt(sh[0], 1)}, {fmt(sh[1], 1)} | "
+                     f"{o.get('shiftCounts', 'n/a')} | {fmt(o.get('medianBestCorr'), 3)} / {fmt(o.get('medianZeroShiftCorr'), 3)} | {o['verdict']} |")
+        L += ["", "Per frame:", "", "| frame | scale status | row flip | scale x / y | corr xx, yy | scope_surround | near | world | all |",
+              "|---|---|---|---|---|---|---|---|---|"]
+        for fr in frames[:FSR3_TABLE_MAX_ROWS]:
+            m = fr.get("motion")
+            if not m:
+                continue
+            sc = m["scale"]
+            corr = sc.get("correlation")
+            cs = f"{fmt(corr[0][0])}, {fmt(corr[1][1])}" if corr else "n/a"
+
+            def off(name):
+                o = m["offsets"][name]
+                return o.get("verdict") or o["status"]
+
+            L.append(f"| {fr['frame']} | {sc.get('status', 'n/a')} | {sc.get('rowFlipDetected')} | {sc.get('scaleX', 'n/a')} / "
+                     f"{sc.get('scaleY', 'n/a')} | {cs} | {off('scope_surround')} | {off('near')} | {off('world')} | {off('all')} |")
+        L += _truncate_note(frames)
+
+    L += ["", "### Temporal stability: flicker inside the disc against outside", ""]
+    if not f["stability"]:
+        L.append("No consecutive frames with fsr3_upscaled / output_hdr.")
+    else:
+        L += ["Flicker = mean |dL| between consecutive frames of the tonemapped luminance, divided by the mean gradient magnitude of the "
+              "current frame in the same region (so textured regions are not penalised). `outside` = world + near. Ratio = disc / outside. "
+              "Still scenes only: real motion also counts as flicker.", "",
+              "| image | pairs | region | mean abs dL | mean gradient | flicker (dL / gradient) |", "|---|---|---|---|---|---|"]
+        for key, label in (("upscaled", "fsr3_upscaled"), ("outputHdr", "output_hdr")):
+            s = f["stability"].get(key)
+            if not s:
+                continue
+            for name in list(REPORT_ORDER) + ["outside"]:
+                r = s["regions"][name]
+                L.append(f"| {label} {s['size'][0]}x{s['size'][1]} | {s['pairs']} | {name} | {fmt(r['meanAbsDL'], 5)} | "
+                         f"{fmt(r['meanGrad'], 5)} | {fmt(r['normalised'], 4)} |")
+        L.append("")
+        for key, label in (("upscaled", "fsr3_upscaled"), ("outputHdr", "output_hdr")):
+            s = f["stability"].get(key)
+            if s:
+                L.append(f"- **{label}: disc / outside flicker ratio {fmt(s['ratioNormalised'], 2)} normalised "
+                         f"({fmt(s['ratioRaw'], 2)} raw |dL|)**, median of per-pair ratios {fmt(s['medianPairRatioNormalised'], 2)}")
+        L += ["", "Per pair (normalised flicker disc / outside, ratio):", "",
+              "| pair | fsr3_upscaled disc | outside | ratio | output_hdr disc | outside | ratio |", "|---|---|---|---|---|---|---|"]
+        for p in pairs[:FSR3_TABLE_MAX_ROWS]:
+            cells = []
+            for key in ("upscaled", "outputHdr"):
+                s = p.get(key)
+                cells += ([fmt(s["regions"]["scope_disc"]["normalised"], 4), fmt(s["regions"]["outside"]["normalised"], 4),
+                           fmt(s["ratioNormalised"], 2)] if s else ["n/a"] * 3)
+            L.append(f"| {p['prev']} -> {p['cur']} | " + " | ".join(cells) + " |")
+        L += _truncate_note(pairs)
+    return L + [""]
 
 
 # --------------------------------------------------------------------------------------
@@ -1367,6 +2015,7 @@ def analyze_images(cap, out_dir, flip_mode, radius, max_pairs, log):
     total = {name: RegionAcc() for name in REGION_NAMES}
     pairs, skipped, dlss, optic = [], [], [], []
     prev = None
+    fsr3_frames, fsr3_pairs, prev_f3 = [], [], None
     for i, frame in enumerate(cap.frames):
         fd = load_frame(cap, frame)
         d = check_dlss(cap, fd)
@@ -1375,6 +2024,15 @@ def analyze_images(cap, out_dir, flip_mode, radius, max_pairs, log):
         o = check_optic(cap, fd)
         if o:
             optic.append(o)
+        f3 = None
+        if has_fsr3(frame):
+            log(f"fsr3 frame {fd.index}")
+            f3 = analyze_fsr3_frame(cap, fd, out_dir)
+            fsr3_frames.append(f3)
+            if (prev_f3 is not None and not frame.get("gapBefore") and not (max_pairs and len(fsr3_pairs) >= max_pairs)):
+                fp = fsr3_pair(prev_f3, f3, out_dir)
+                if fp:
+                    fsr3_pairs.append(fp)
         if prev is not None:
             pidx = prev.index
             if frame.get("gapBefore"):
@@ -1387,11 +2045,16 @@ def analyze_images(cap, out_dir, flip_mode, radius, max_pairs, log):
                 log(f"pair {pidx} -> {fd.index}")
                 accs, info = analyze_pair(prev, fd, radius, out_dir)
                 info["regions"] = {name: accs[name].stats(name) for name in REPORT_ORDER}
+                info["fsr3Cur"] = frame.get("fsr3")
                 pairs.append(info)
                 for name in REGION_NAMES:
                     total[name].merge(accs[name])
         prev = fd
-    return orient, {name: total[name].stats(name) for name in REPORT_ORDER}, pairs, skipped, dlss, optic
+        prev_f3 = f3
+    fsr3 = summarize_fsr3([f.info for f in fsr3_frames], fsr3_pairs)
+    if fsr3["present"]:
+        log(f"FSR3: {len(fsr3_frames)} frames with fsr3_* data, {len(fsr3_pairs)} pairs")
+    return orient, {name: total[name].stats(name) for name in REPORT_ORDER}, pairs, skipped, dlss, optic, fsr3
 
 
 def analyze_capture(folder, out_dir, flip_mode="auto", radius=24, max_pairs=0, log=print):
@@ -1402,9 +2065,9 @@ def analyze_capture(folder, out_dir, flip_mode="auto", radius=24, max_pairs=0, l
     image_analysis = cap.meta.get("mode") != "PoseOnly" and any(f.get("textures") for f in cap.frames)
     mode = cap.meta.get("mode") or ("Full" if image_analysis else "PoseOnly")
     if image_analysis:
-        orient, aggregate, pairs, skipped, dlss, optic = analyze_images(cap, out_dir, flip_mode, radius, max_pairs, log)
+        orient, aggregate, pairs, skipped, dlss, optic, fsr3 = analyze_images(cap, out_dir, flip_mode, radius, max_pairs, log)
     else:
-        orient, aggregate, pairs, skipped, dlss, optic = None, {}, [], [], [], []
+        orient, aggregate, pairs, skipped, dlss, optic, fsr3 = None, {}, [], [], [], [], {"present": False}
         log(f"mode {mode}: no textures, image analysis skipped; analysing the pose series only")
 
     pose = analyze_pose(cap.frames)
@@ -1433,6 +2096,7 @@ def analyze_capture(folder, out_dir, flip_mode="auto", radius=24, max_pairs=0, l
         "externalSettings": cap.meta.get("externalSettings"),
         "externalSettingsWarnings": external_settings_warnings(cap.meta.get("externalSettings")),
         "pose": pose,
+        "fsr3": fsr3,
         "analyzerNotes": [
             "scope_disc here excludes the rim band (|r - rMask| <= 4 px), which is reported as scope_rim.",
             "Rim blocks contain two different motions (scope image / world), so block matching there is "
@@ -1530,12 +2194,20 @@ def build_markdown(s):
         L.append(f"- capture deviations from the contract: {s['captureDeviations']}")
     if image:
         L += image_markdown(s)
+        if (s.get("fsr3") or {}).get("present"):
+            L += fsr3_markdown(s["fsr3"])
     L += pose_markdown(s["pose"])
     if image:
         L += ["", "## Per pair", ""]
         for p in s["pairs"]:
             L += [f"### frames {p['prev']} -> {p['cur']}", "",
                   f"jitter prev {p['jitterPrev']} cur {p['jitterCur']}; images: " + ", ".join(f"`{n}`" for n in p["images"]), ""]
+            if p.get("fsr3Cur"):
+                m = p["fsr3Cur"]
+                L += [f"fsr3 (frame {p['cur']}): renderSize {_list_str(m.get('renderSize'))}, displaySize {_list_str(m.get('displaySize'))}, "
+                      f"jitter {_list_str(m.get('jitter'), 4)}, jitterPhaseCount {m.get('jitterPhaseCount')}, "
+                      f"opticOrCollimator {m.get('opticOrCollimator')}, reactiveThreshold {m.get('reactiveThreshold')}, "
+                      f"externalCommandBuffer {m.get('externalCommandBuffer')}, frameNum {m.get('frameNum')}", ""]
             L += region_table(p["regions"]) + [""]
         if s["skippedPairs"]:
             L += ["## Skipped pairs", ""] + [f"- {k['prev']} -> {k['cur']}: {k['reason']}" for k in s["skippedPairs"]] + [""]
@@ -1827,6 +2499,98 @@ def selftest_pose_only(tmp, check):
           f"pose-rel-still: verdict '{c['verdict']}' ({c['reason']})")
 
 
+def synthesize_fsr3_capture(folder, shift=(-6, 0), display=(640, 360)):
+    """Full capture plus FSR3 textures at display scale 2: the alpha snapshots hold a miniature of the frame in their lower-left
+    corner, the dilated MVs are -main_motion displaced by `shift` px (dilated(x + shift) = -main(x)), the reactive mask is the
+    disc, and the upscaled output / output_hdr are static apart from noise inside the disc (flicker)."""
+    synthesize_capture(folder)
+    cap = Capture(folder)
+    h, w = 180, 320
+    dw, dh = display
+    hm, wm = h * h // dh, w * w // dw
+    rng = np.random.default_rng(777)
+    base = None
+    for k, frame in enumerate(cap.frames):
+        fd = load_frame(cap, frame)
+        color, depth = fd.color, fd.depth_raw
+        disc = fd.labels == 2
+        after = np.zeros((h, w, 4), dtype=np.float32)
+        after[:hm, :wm] = area_downscale(color, hm, wm)
+        before = after.copy()
+        before[..., :3] *= 0.5
+        reactive = (disc * 255).astype(np.uint8)[..., None]
+        dil = np.roll(-fd.mv, (shift[1], shift[0]), axis=(0, 1))
+        if base is None:
+            base = fit_size(color, dh, dw).copy()
+        up = base.copy()
+        up[..., :3] += rng.normal(0.0, 0.002, up[..., :3].shape).astype(np.float32)
+        disc_up = fit_size(fd.labels, dh, dw) == 2
+        up[disc_up, :3] += rng.normal(0.0, 0.1, (int(disc_up.sum()), 3)).astype(np.float32)
+        lock = np.full((dh, dw, 2), 0.5, dtype=np.float32)
+        j = frame["jitterContentShiftPixels"]
+        frame["ssRatio"] = 0.5
+        frame["fsr3"] = {"renderSize": [w, h], "displaySize": [dw, dh], "jitter": [-j[0], -j[1]], "jitterPhaseCount": 8,
+                         "opticOrCollimator": True, "reactiveThreshold": 0.05, "externalCommandBuffer": True, "frameNum": 100 + k}
+        pre = f"f{k:02d}_"
+        frame["textures"] += [
+            _write_tex(folder, pre + "fsr3_color.raw", "fsr3_color", color, "float16", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_before_alpha.raw", "fsr3_before_alpha", before, "float16", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_after_alpha.raw", "fsr3_after_alpha", after, "float16", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_reactive.raw", "fsr3_reactive", reactive, "uint8", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_dilated_reactive.raw", "fsr3_dilated_reactive",
+                       np.concatenate([reactive, np.zeros_like(reactive)], axis=2), "uint8", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_dilated_motion.raw", "fsr3_dilated_motion", dil, "float16", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_dilated_depth.raw", "fsr3_dilated_depth", depth, "float32", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_prepared_color.raw", "fsr3_prepared_color", color, "float16", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_lock_status.raw", "fsr3_lock_status", lock, "float16", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "fsr3_upscaled.raw", "fsr3_upscaled", up, "float16", "bottomUp", False, "fsr3"),
+            _write_tex(folder, pre + "output_hdr.raw", "output_hdr", up, "float16", "bottomUp", False, "output")]
+    with open(os.path.join(folder, "capture.json"), "w", encoding="utf-8") as f:
+        json.dump(cap.meta, f)
+
+
+def selftest_fsr3(tmp, check):
+    folder = os.path.join(tmp, "fsr3")
+    os.makedirs(folder)
+    synthesize_fsr3_capture(folder, shift=(-6, 0))
+    out = os.path.join(folder, "analysis")
+    s = analyze_capture(folder, out, log=lambda *_: None)
+    f = s["fsr3"]
+    check(f["present"] and len(f["frames"]) == 4 and len(f["pairs"]) == 3, f"fsr3: frames/pairs {len(f.get('frames', []))}/{len(f.get('pairs', []))}")
+    if not f["present"]:
+        return
+    al = f["alignment"]
+    check(al["afterAlpha"]["verdict"] == "miniature" and al["beforeAlpha"]["verdict"] == "miniature",
+          f"fsr3: snapshot alignment {al['afterAlpha']} / {al['beforeAlpha']}")
+    check(al["color"]["verdict"] == "1:1", f"fsr3: fsr3_color alignment {al['color']}")
+    check(f["checks"]["colorCheck"]["verdict"] == "identical to main_color"
+          and f["checks"]["preparedColorCheck"]["verdict"] == "identical to main_color"
+          and f["checks"]["dilatedDepthCheck"]["verdict"] == "identical to main_depth", f"fsr3: checks {f['checks']}")
+    reg = f["regions"]
+    check(reg["scope_disc"]["reactiveMean"] > 0.99 and reg["scope_disc"]["reactiveFrac"] > 0.99 and reg["world"]["reactiveMean"] < 0.01
+          and reg["scope_disc"]["dilatedReactive1Mean"] < 0.01, f"fsr3: reactive stats {reg['scope_disc']} / {reg['world']}")
+    check(abs(f["reactiveMiniature"]["areaShare"] - 0.25) < 0.01, f"fsr3: reactiveMiniature {f['reactiveMiniature']}")
+    mv = f["motion"]
+    sl = mv["slopes"]["world"]
+    check(abs(sl["slope"][0] + 1.0) < 0.1 and abs(sl["slope"][1] + 1.0) < 0.1 and "negated" in sl["scaleX"], f"fsr3: slope {sl}")
+    for name in ("scope_surround", "all"):
+        o = mv["offsets"][name]
+        check(o["framesMatched"] == 4 and o["medianShiftPx"] == [-6.0, 0.0], f"fsr3: offset {name}: {o}")
+    check("left" in mv["offsets"]["scope_surround"]["verdict"], f"fsr3: offset verdict {mv['offsets']['scope_surround']['verdict']}")
+    for key in ("upscaled", "outputHdr"):
+        st = f["stability"][key]
+        check(st["ratioNormalised"] > 3.0 and st["regions"]["scope_disc"]["meanAbsDL"] > 0.01, f"fsr3: stability {key}: {st['ratioNormalised']}")
+    for fr in f["frames"]:
+        for img in fr["images"]:
+            check(os.path.getsize(os.path.join(out, img)) > 64, f"fsr3: {img} missing or empty")
+    for p in f["pairs"]:
+        for img in p["images"]:
+            check(os.path.getsize(os.path.join(out, img)) > 64, f"fsr3: {img} missing or empty")
+    with open(os.path.join(out, "summary.md"), encoding="utf-8") as md:
+        text = md.read()
+    check("## FSR3 internals" in text and "displaced by" in text and "disc / outside flicker ratio" in text, "fsr3: summary.md section incomplete")
+
+
 def selftest():
     tmp = tempfile.mkdtemp(prefix="fto-temporal-selftest-")
     failures = []
@@ -1887,6 +2651,9 @@ def selftest():
                 path = os.path.join(out, img)
                 check(os.path.isfile(path) and os.path.getsize(path) > 64, f"{img} missing or empty")
         selftest_pose_only(tmp, check)
+        with open(os.path.join(out, "summary.md"), encoding="utf-8") as md:
+            check("FSR3" not in md.read() and summary["fsr3"] == {"present": False}, "a capture without fsr3_* data must have no FSR3 section")
+        selftest_fsr3(tmp, check)
     except Exception as ex:  # noqa: BLE001 - report any failure as a selftest failure
         failures.append(f"exception: {type(ex).__name__}: {ex}")
     finally:

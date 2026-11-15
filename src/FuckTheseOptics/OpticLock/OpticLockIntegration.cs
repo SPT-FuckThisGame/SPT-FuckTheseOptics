@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using BSG.CameraEffects;
@@ -23,6 +24,7 @@ namespace FuckTheseOptics.OpticLock;
 internal sealed class OpticLockIntegration : IDisposable
 {
     private const string LensShaderName = "CW FX/OpticSight";
+    private const string GlassShaderName = "CW FX/OpticLens";
     private const string NativeMaskName = "Optic Culling Mask";
 
     // Frames a discontinuity is held: the render thread lags the main thread by up to a frame.
@@ -167,6 +169,24 @@ internal sealed class OpticLockIntegration : IDisposable
     private float _fadeScale = 1f;
     private int _nativeResolution;
     private int _size;
+
+    /// <summary>
+    /// Scope glass renderers (<c>CW FX/OpticLens</c>) of the locked scope, collected at activation by <see cref="CollectGlass"/>. They draw
+    /// after the back lens and inside the lens stencil, where the composite overwrites them, but FSR2/FSR3's reactive mask sees them.
+    /// </summary>
+    private readonly List<Renderer> _glass = new(4);
+
+    /// <summary>Renderers hidden for <see cref="_hiddenFor"/>'s current cull (see <see cref="HideNativeLens"/>); empty otherwise.</summary>
+    private readonly List<Renderer> _hidden = new(4);
+
+    /// <summary>Reused buffer for <see cref="CollectGlass"/>.</summary>
+    private readonly List<Renderer> _scratch = new(64);
+
+    /// <summary>The camera whose pre-render restores <see cref="_hidden"/>.</summary>
+    private Camera _hiddenFor;
+
+    /// <summary>Cached <see cref="Camera.onPreRender"/> subscription (one allocation at start).</summary>
+    private Camera.CameraCallback _onPreRender;
 
     // Largest disc extent seen at render time (optic pre-cull) since the last Update. EFT's weapon animation moves the
     // scope into its aimed pose after Update, so geometry computed in Update underestimates the disc by 14-19%
@@ -320,6 +340,8 @@ internal sealed class OpticLockIntegration : IDisposable
             _harmony.Patch(render, transpiler: lensDraw);
             _harmony.Patch(clearMotion, transpiler: new HarmonyMethod(typeof(OpticLockHooks), nameof(OpticLockHooks.ReplaceGrassVp)));
             _harmony.Patch(retricePreCull, postfix: new HarmonyMethod(typeof(OpticLockHooks), nameof(OpticLockHooks.AfterRetricePreCull)));
+            _onPreRender = OnCameraPreRender;
+            Camera.onPreRender += _onPreRender;
             Instance = this;
             _ready = true;
         }
@@ -788,6 +810,7 @@ internal sealed class OpticLockIntegration : IDisposable
         _lens = scene.Lens;
         _ssaa = scene.Ssaa;
         _lensTransform = scene.Lens.transform;
+        CollectGlass();
         _lensMesh = mesh;
         _lensBlock ??= new MaterialPropertyBlock();
         _lensMaterial = scene.LensMaterial;
@@ -1228,6 +1251,7 @@ internal sealed class OpticLockIntegration : IDisposable
         }
 
         _fadeScale = valid ? 1f - _lensMaterial.GetFloat(SwitchId) : -1f;
+        if (valid) HideNativeLens();
 
         // The optic did not render this frame (it renders before the main camera): its RT and motion are stale.
         if (_opticFrame != Time.frameCount)
@@ -1252,6 +1276,78 @@ internal sealed class OpticLockIntegration : IDisposable
         }
 
         RecordMain();
+    }
+
+    /// <summary>
+    /// Keeps EFT's own forward draws of the lens and the scope glass out of the main camera's render while the composite replaces them. The
+    /// composite overwrites both inside the lens stencil anyway, but under FSR2/FSR3 they are not harmless: their auto-reactive mask compares
+    /// the camera target before and after the transparent pass, sees the native lens image (and the glass reflection) over the back lens and
+    /// stops accumulating history there, so the composited scope image flickered (temporal captures 2026-11-15, Optic Lock on and off alike).
+    /// </summary>
+    /// <remarks>
+    /// Called from the main pre-cull. <see cref="Renderer.forceRenderingOff"/> is read when a camera culls, and
+    /// <see cref="CommandBuffer.DrawRenderer(Renderer, Material, int, int)"/> ignores it (both verified in the Unity 2022.3.43f1 editor),
+    /// so it is cleared again at the main camera's pre-render: other cameras, the composite and the OutputOptic lens draws are unaffected.
+    /// A renderer already forced off by someone else is left alone.
+    /// </remarks>
+    private void HideNativeLens()
+    {
+        if (_hiddenFor != null || _lens == null) return;
+        Hide(_lens);
+        for (int i = 0; i < _glass.Count; i++) Hide(_glass[i]);
+        if (_hidden.Count > 0) _hiddenFor = _main;
+    }
+
+    /// <summary>Forces <paramref name="renderer"/> off for the current main cull and records it for <see cref="ShowNativeLens"/>.</summary>
+    private void Hide(Renderer renderer)
+    {
+        if (renderer == null || renderer.forceRenderingOff) return;
+        renderer.forceRenderingOff = true;
+        _hidden.Add(renderer);
+    }
+
+    /// <summary><see cref="Camera.onPreRender"/> for every camera: restores the hidden renderers once the main camera has culled.</summary>
+    private void OnCameraPreRender(Camera camera)
+    {
+        if (_hiddenFor is null || camera != _hiddenFor) return;
+        ShowNativeLens();
+    }
+
+    /// <summary>Restores the renderers hidden by <see cref="HideNativeLens"/>, if any.</summary>
+    private void ShowNativeLens()
+    {
+        _hiddenFor = null;
+        for (int i = 0; i < _hidden.Count; i++)
+        {
+            var renderer = _hidden[i];
+            if (renderer != null) renderer.forceRenderingOff = false;
+        }
+
+        _hidden.Clear();
+    }
+
+    /// <summary>
+    /// Collects the <c>CW FX/OpticLens</c> glass renderers of the scope that owns the lens: below the lens' nearest <c>(Clone)</c> ancestor
+    /// (the scope's prefab instance), skipping mods attached to the scope (nested <c>(Clone)</c> instances). Runs once per activation.
+    /// </summary>
+    private void CollectGlass()
+    {
+        _glass.Clear();
+        var root = _lensTransform.parent;
+        while (root != null && !root.name.EndsWith("(Clone)", StringComparison.Ordinal)) root = root.parent;
+        if (root == null) return;
+        root.GetComponentsInChildren(false, _scratch);
+        for (int i = 0; i < _scratch.Count; i++)
+        {
+            var renderer = _scratch[i];
+            var material = renderer.sharedMaterial;
+            if (material == null || material.shader == null || material.shader.name != GlassShaderName) continue;
+            var parent = renderer.transform.parent;
+            while (parent != null && parent != root && !parent.name.EndsWith("(Clone)", StringComparison.Ordinal)) parent = parent.parent;
+            if (parent == root) _glass.Add(renderer);
+        }
+
+        _scratch.Clear();
     }
 
     // The boundary measured by last frame's composite is usable only if that composite ran (this feature's own validation
@@ -1496,6 +1592,7 @@ internal sealed class OpticLockIntegration : IDisposable
         }
 
         _active = false;
+        ShowNativeLens();
         RestoreBlend();
         try
         {
@@ -1593,6 +1690,7 @@ internal sealed class OpticLockIntegration : IDisposable
         _lens = null;
         _lensTransform = null;
         _lensMesh = null;
+        _glass.Clear();
         _retrice = null;
         _mainPrecise = false;
         _lensMaterial = null;
@@ -1608,6 +1706,12 @@ internal sealed class OpticLockIntegration : IDisposable
     {
         _ready = false;
         RestoreBlend();
+        if (_onPreRender != null)
+        {
+            Camera.onPreRender -= _onPreRender;
+            _onPreRender = null;
+        }
+
         _grassPending = false;
         _grassLayer = null;
         _grassCamera = null;

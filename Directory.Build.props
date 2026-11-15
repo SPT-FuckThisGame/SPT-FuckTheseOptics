@@ -8,7 +8,7 @@
     <HasServer>false</HasServer>
     <PluginGuid>com.rootdarkarchon.fucktheseoptics</PluginGuid>
     <ServerModGuid Condition="'$(HasServer)' == 'true'">com.rootdarkarchon.fucktheseoptics</ServerModGuid>
-    <Version>0.4.2</Version>
+    <Version>0.4.3</Version>
     <SptLabel>SPT4.1</SptLabel>
     <Authors>rootdarkarchon</Authors>
     <Company>$(Authors)</Company>

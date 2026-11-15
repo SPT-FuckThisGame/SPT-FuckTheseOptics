@@ -18,7 +18,8 @@ namespace FuckTheseOptics.Diagnostics;
 
 // Temporal frame capture (docs/research/temporal-capture-format.md; capture.json fields are documented there).
 // Records N consecutive main-camera renders: colour, motion vectors and depth at the end of AfterForwardAlpha, the
-// DLSS input copies, the final post-upscale HDR image (SSAAPropagator's output target), the frame shown on screen,
+// DLSS input copies, FSR3's internal textures (inputs, reactive masks, dilated motion vectors and depth, lock status,
+// upscaled output), the final post-upscale HDR image (SSAAPropagator's output target), the frame shown on screen,
 // Optic Lock's optic textures and all camera/jitter metadata.
 // Idle cost: two static reads in each hook and one flag read in Update; nothing is allocated or recorded.
 //
@@ -67,7 +68,11 @@ internal sealed class TemporalCapture : IDisposable
         "output_ldr is ScreenCapture.CaptureScreenshotIntoRenderTexture at WaitForEndOfFrame of the frame's render: the final displayed frame in 8 bits per channel " +
         "as the back buffer holds it (sRGB-encoded), screen size, including every camera and the UI; its row order is declared bottomUp unverified, so the analyzer's sky check decides. " +
         "The former output_color (CameraTarget at AfterEverything) was removed: that target is the back buffer and read as zeros. " +
-        "Extra frame fields: jitterContentShiftPixels, dlssMVScale, swapDLSSUpDown, dlssJitterScale, pose, notes. " + RelativePoseDeviation + " " +
+        "Extra frame fields: jitterContentShiftPixels, dlssMVScale, swapDLSSUpDown, dlssJitterScale, fsr3, pose, notes. " +
+        "The optional fsr3_* textures (space fsr3) and the fsr3 object exist only when FSR3Wrapper.PrepareOutput ran for the main camera inside the frame's main-layer pre-cull (first call only): " +
+        "1:1 copies of the wrapper's private render textures and of its source argument, taken after its dispatches (appended to the external command buffer, or copied at once when the wrapper ran its own); " +
+        "fsr3_dilated_motion and fsr3_lock_status are the buffers written by that call (selected by isOddFrame after its flip); fsr3 sizes and formats are the textures' own, " +
+        "so fsr3_color/fsr3_before_alpha/fsr3_after_alpha/fsr3_prepared_color are render-size and fsr3_upscaled is display-size; a texture the capture cannot describe (or that is missing) is omitted and named in the frame's notes. " + RelativePoseDeviation + " " +
         "Raw files are written as soon as each readback completes, capture.json when all of them are on disk.";
 
     private const string PoseOnlyDeviations =
@@ -102,6 +107,7 @@ internal sealed class TemporalCapture : IDisposable
     private AccessTools.FieldRef<SSAA, SSAAImpl> _implOf;
     private AccessTools.FieldRef<SSAAPropagator, RenderTexture[]> _hdrTargetsOf;
     private AccessTools.FieldRef<SSAAPropagator, int> _hdrIndexOf;
+    private Fsr3Fields _fsr3;
     private Action<RenderTexture> _captureScreenshot;
     private bool _ready;
 
@@ -167,6 +173,7 @@ internal sealed class TemporalCapture : IDisposable
             _implOf = AccessTools.FieldRefAccess<SSAA, SSAAImpl>("_impl");
             _hdrTargetsOf = AccessTools.FieldRefAccess<SSAAPropagator, RenderTexture[]>("_resampledColorTargetHDR");
             _hdrIndexOf = AccessTools.FieldRefAccess<SSAAPropagator, int>("_currentDestinationHDR");
+            _fsr3 = Fsr3Fields.Resolve();
 
             // UnityEngine.ScreenCaptureModule is not a compile reference of this plugin, so the call is bound by reflection.
             var screenCapture = Type.GetType("UnityEngine.ScreenCapture, UnityEngine.ScreenCaptureModule");
@@ -197,6 +204,13 @@ internal sealed class TemporalCapture : IDisposable
                 throw new MissingMethodException("SSAAPropagator.FillCommandBuffer(CommandBuffer, RenderTargetIdentifier, RenderTargetIdentifier)");
             }
 
+            var prepareOutput = AccessTools.DeclaredMethod(typeof(FSR3Wrapper), nameof(FSR3Wrapper.PrepareOutput),
+                new[] { typeof(RenderTexture), typeof(RenderTexture), typeof(Vector2), typeof(int), typeof(Camera), typeof(bool), typeof(CommandBuffer) });
+            if (prepareOutput == null)
+            {
+                throw new MissingMethodException("FSR3Wrapper.PrepareOutput(RenderTexture, RenderTexture, Vector2, int, Camera, bool, CommandBuffer)");
+            }
+
             _harmony = new Harmony(Plugin.TemporalCaptureHarmonyId);
 
             // The postfix reads Optic Lock's per-frame state, which its own main-layer postfix (id .opticlock) publishes.
@@ -208,6 +222,7 @@ internal sealed class TemporalCapture : IDisposable
                     after = new[] { Plugin.OpticLockHarmonyId }
                 });
             _harmony.Patch(copy, postfix: new HarmonyMethod(typeof(TemporalCapture), nameof(AfterCopyDepthMotion)));
+            _harmony.Patch(prepareOutput, postfix: new HarmonyMethod(typeof(TemporalCapture), nameof(AfterPrepareOutput)));
 
             // Last, so the copy is recorded after every other patch's work in the same method (FillCommandBuffer is only reached with an external buffer from the layer).
             _harmony.Patch(fill, postfix: new HarmonyMethod(typeof(TemporalCapture), nameof(AfterFillCommandBuffer)) { priority = Priority.Last });
@@ -449,6 +464,23 @@ internal sealed class TemporalCapture : IDisposable
         }
     }
 
+    // Postfix of FSR3Wrapper.PrepareOutput (SSAAImpl.TryRenderFSR3, called inside the main layer's OnPreCull): arguments by index (0 source, 4 mainCamera,
+    // 5 opticOrCollimator, 6 externalCommandBuffer). The wrapper has already flipped isOddFrame and incremented frameNum when this runs.
+    internal static void AfterPrepareOutput(FSR3Wrapper __instance, RenderTexture __0, Camera __4, bool __5, CommandBuffer __6)
+    {
+        if (!_capturing) return;
+        var capture = _instance;
+        if (capture == null || capture._poseOnly) return;
+        try
+        {
+            capture.RecordFsr3(__instance, __0, __4, __5, __6);
+        }
+        catch (Exception exception)
+        {
+            capture.Abort(exception.Message);
+        }
+    }
+
     // Postfix of SSAAPropagator.FillCommandBuffer: PPv2 calls it inside the main layer's OnPreCull (PostProcessLayer.Render ->
     // BuildCommandBuffers) with the layer's command buffer, after the upscaler and the OutputOptic lens/reticle/window draws.
     internal static void AfterFillCommandBuffer(SSAAPropagator __instance, CommandBuffer __0)
@@ -469,7 +501,7 @@ internal sealed class TemporalCapture : IDisposable
     private void OpenFrame(PostProcessLayer layer)
     {
         if (!ReferenceEquals(layer, _mainLayer) || Time.frameCount == _lastOpenedFrame) return;
-        var frame = new CaptureFrame(_poseOnly ? 0 : 10) { Index = _frames.Count, FrameCount = Time.frameCount, InPreCull = true };
+        var frame = new CaptureFrame(_poseOnly ? 0 : 20) { Index = _frames.Count, FrameCount = Time.frameCount, InPreCull = true };
         _frames.Add(frame);
         _current = frame;
         _lastOpenedFrame = frame.FrameCount;
@@ -495,6 +527,71 @@ internal sealed class TemporalCapture : IDisposable
     private void CopyDlss(CaptureFrame frame, CommandBuffer commands, string name, RenderTexture source)
     {
         var target = Track(frame, name, source.width, source.height, source.graphicsFormat, "dlss");
+        if (commands != null) commands.CopyTexture(source, target);
+        else Graphics.CopyTexture(source, target);
+    }
+
+    // Copies FSR3's internals after its dispatches: appended to the external buffer (it executes later, in order), or run now when the wrapper
+    // executed its own buffer. Metadata is read after the wrapper's flip: the dilated motion vectors written this call are _dilated_motion_vectors0
+    // when isOddFrame is now false, else 1; the lock status written is _lock_status0 when isOddFrame is now true, else 1.
+    private void RecordFsr3(FSR3Wrapper wrapper, RenderTexture source, Camera camera, bool opticOrCollimator, CommandBuffer commands)
+    {
+        var frame = _current;
+        if (frame == null || !frame.InPreCull || frame.HasFsr3 || _main == null || !ReferenceEquals(camera, _main)) return;
+        var fields = _fsr3;
+        var renderSize = fields.RenderSize(wrapper);
+        var displaySize = fields.DisplaySize(wrapper);
+        var jitter = fields.JitterVec(wrapper);
+        if (renderSize == null || renderSize.Length < 2 || displaySize == null || displaySize.Length < 2 || jitter == null || jitter.Length < 2)
+        {
+            throw new InvalidOperationException("FSR3Wrapper size or jitter arrays are missing");
+        }
+
+        bool odd = fields.IsOddFrame(wrapper);
+        frame.HasFsr3 = true;
+        frame.Fsr3 = new Fsr3Info
+        {
+            RenderWidth = renderSize[0],
+            RenderHeight = renderSize[1],
+            DisplayWidth = displaySize[0],
+            DisplayHeight = displaySize[1],
+            JitterX = jitter[0],
+            JitterY = jitter[1],
+            JitterPhaseCount = fields.JitterPhaseCount(wrapper),
+            OpticOrCollimator = opticOrCollimator,
+            ReactiveThreshold = opticOrCollimator ? 0.05f : 0.2f,
+            ExternalCommandBuffer = commands != null,
+            FrameNum = fields.FrameNum(wrapper) - 1
+        };
+
+        CopyFsr3(frame, commands, "fsr3_color", source);
+        CopyFsr3(frame, commands, "fsr3_before_alpha", fields.BeforeAlpha(wrapper));
+        CopyFsr3(frame, commands, "fsr3_after_alpha", fields.AfterAlpha(wrapper));
+        CopyFsr3(frame, commands, "fsr3_reactive", fields.ReactiveMask(wrapper));
+        CopyFsr3(frame, commands, "fsr3_dilated_reactive", fields.DilatedReactiveMasks(wrapper));
+        CopyFsr3(frame, commands, "fsr3_dilated_motion", odd ? fields.DilatedMotion1(wrapper) : fields.DilatedMotion0(wrapper));
+        CopyFsr3(frame, commands, "fsr3_dilated_depth", fields.DilatedDepth(wrapper));
+        CopyFsr3(frame, commands, "fsr3_prepared_color", fields.PreparedColor(wrapper));
+        CopyFsr3(frame, commands, "fsr3_lock_status", odd ? fields.LockStatus0(wrapper) : fields.LockStatus1(wrapper));
+        CopyFsr3(frame, commands, "fsr3_upscaled", fields.Upscaled(wrapper));
+    }
+
+    // A missing, uncreated, multisampled or undescribable texture is skipped with a note; the rest of the frame is still recorded.
+    private void CopyFsr3(CaptureFrame frame, CommandBuffer commands, string name, RenderTexture source)
+    {
+        string reason = null;
+        if (source == null) reason = "the wrapper holds no such texture";
+        else if (!source.IsCreated()) reason = "the texture is not created";
+        else if (source.antiAliasing > 1) reason = "the texture is multisampled";
+        else if (!TryDescribe(source.graphicsFormat, out _, out _, out _)) reason = "unsupported format " + source.graphicsFormat;
+        if (reason != null)
+        {
+            string note = name + " omitted: " + reason;
+            frame.Fsr3Notes = frame.Fsr3Notes == null ? note : frame.Fsr3Notes + "; " + note;
+            return;
+        }
+
+        var target = Track(frame, name, source.width, source.height, source.graphicsFormat, "fsr3");
         if (commands != null) commands.CopyTexture(source, target);
         else Graphics.CopyTexture(source, target);
     }
@@ -544,6 +641,7 @@ internal sealed class TemporalCapture : IDisposable
         var opticLock = OpticLockIntegration.Instance;
         bool opticActive = opticLock != null && opticLock.TryGetCaptureState(out optic);
         string frameNotes = _poseOnly ? "" : RecordTextures(frame, width, height, opticActive, in optic);
+        if (frame.Fsr3Notes != null) frameNotes = frameNotes.Length > 0 ? frameNotes + "; " + frame.Fsr3Notes : frame.Fsr3Notes;
 
         frame.Head = BuildHead(frame, width, height, opticActive, in optic, frameNotes);
         _openedFrames++;
@@ -612,7 +710,11 @@ internal sealed class TemporalCapture : IDisposable
 
     private CaptureTexture TrackCapture(CaptureFrame frame, string name, int width, int height, GraphicsFormat format, string space)
     {
-        Describe(format, out int channels, out int bytesPerPixel, out string dtype);
+        if (!TryDescribe(format, out int channels, out int bytesPerPixel, out string dtype))
+        {
+            throw new NotSupportedException("unsupported capture format " + format);
+        }
+
         var target = new RenderTexture(width, height, 0, format)
         {
             name = "FTO temporal " + name,
@@ -645,7 +747,7 @@ internal sealed class TemporalCapture : IDisposable
         return texture;
     }
 
-    private static void Describe(GraphicsFormat format, out int channels, out int bytesPerPixel, out string dtype)
+    private static bool TryDescribe(GraphicsFormat format, out int channels, out int bytesPerPixel, out string dtype)
     {
         switch (format)
         {
@@ -653,40 +755,53 @@ internal sealed class TemporalCapture : IDisposable
                 channels = 4;
                 bytesPerPixel = 16;
                 dtype = "float32";
-                return;
+                return true;
             case GraphicsFormat.R32G32_SFloat:
                 channels = 2;
                 bytesPerPixel = 8;
                 dtype = "float32";
-                return;
+                return true;
             case GraphicsFormat.R32_SFloat:
                 channels = 1;
                 bytesPerPixel = 4;
                 dtype = "float32";
-                return;
+                return true;
             case GraphicsFormat.R16G16B16A16_SFloat:
                 channels = 4;
                 bytesPerPixel = 8;
                 dtype = "float16";
-                return;
+                return true;
             case GraphicsFormat.R16G16_SFloat:
                 channels = 2;
                 bytesPerPixel = 4;
                 dtype = "float16";
-                return;
+                return true;
             case GraphicsFormat.R16_SFloat:
                 channels = 1;
                 bytesPerPixel = 2;
                 dtype = "float16";
-                return;
+                return true;
             case GraphicsFormat.R8G8B8A8_UNorm:
             case GraphicsFormat.R8G8B8A8_SRGB:
                 channels = 4;
                 bytesPerPixel = 4;
                 dtype = "uint8";
-                return;
+                return true;
+            case GraphicsFormat.R8G8_UNorm:
+                channels = 2;
+                bytesPerPixel = 2;
+                dtype = "uint8";
+                return true;
+            case GraphicsFormat.R8_UNorm:
+                channels = 1;
+                bytesPerPixel = 1;
+                dtype = "uint8";
+                return true;
             default:
-                throw new NotSupportedException("unsupported capture format " + format);
+                channels = 0;
+                bytesPerPixel = 0;
+                dtype = null;
+                return false;
         }
     }
 
@@ -762,11 +877,38 @@ internal sealed class TemporalCapture : IDisposable
             }
         }
 
+        if (frame.HasFsr3) AppendFsr3(sb, in frame.Fsr3);
+
         sb.Append(",\n      \"pose\": ");
         AppendPose(sb, frame);
         sb.Append(",\n      \"notes\": ");
         TemporalCaptureJson.String(sb, frameNotes);
         return sb.ToString();
+    }
+
+    private static void AppendFsr3(StringBuilder sb, in Fsr3Info info)
+    {
+        sb.Append(",\n      \"fsr3\": { \"renderSize\": [");
+        TemporalCaptureJson.Integer(sb, info.RenderWidth);
+        sb.Append(", ");
+        TemporalCaptureJson.Integer(sb, info.RenderHeight);
+        sb.Append("], \"displaySize\": [");
+        TemporalCaptureJson.Integer(sb, info.DisplayWidth);
+        sb.Append(", ");
+        TemporalCaptureJson.Integer(sb, info.DisplayHeight);
+        sb.Append("], \"jitter\": ");
+        TemporalCaptureJson.Floats(sb, info.JitterX, info.JitterY);
+        sb.Append(", \"jitterPhaseCount\": ");
+        TemporalCaptureJson.Float(sb, info.JitterPhaseCount);
+        sb.Append(", \"opticOrCollimator\": ");
+        TemporalCaptureJson.Bool(sb, info.OpticOrCollimator);
+        sb.Append(", \"reactiveThreshold\": ");
+        TemporalCaptureJson.Float(sb, info.ReactiveThreshold);
+        sb.Append(", \"externalCommandBuffer\": ");
+        TemporalCaptureJson.Bool(sb, info.ExternalCommandBuffer);
+        sb.Append(", \"frameNum\": ");
+        TemporalCaptureJson.Integer(sb, info.FrameNum);
+        sb.Append(" }");
     }
 
     private static void AppendOptic(StringBuilder sb, in OpticLockCaptureState optic)
@@ -1240,12 +1382,85 @@ internal sealed class TemporalCapture : IDisposable
         internal bool Requested;
         internal bool LdrCaptured;
         internal Vector2 DlssMvScale;
+        internal bool HasFsr3;
+        internal Fsr3Info Fsr3;
+        internal string Fsr3Notes;
         internal CaptureTexture Ldr;
         internal string Head;
 
         internal CaptureFrame(int textureCapacity)
         {
             Textures = new List<CaptureTexture>(textureCapacity);
+        }
+    }
+
+    // FSR3Wrapper state sampled in the PrepareOutput postfix; written as the frame's "fsr3" object.
+    private struct Fsr3Info
+    {
+        internal int RenderWidth;
+        internal int RenderHeight;
+        internal int DisplayWidth;
+        internal int DisplayHeight;
+        internal float JitterX;
+        internal float JitterY;
+        internal float JitterPhaseCount;
+        internal bool OpticOrCollimator;
+        internal float ReactiveThreshold;
+        internal bool ExternalCommandBuffer;
+        internal int FrameNum;
+    }
+
+    // Cached accessors of FSR3Wrapper's private fields (EFT 0.16.9.40743); a missing or retyped field throws MissingFieldException at start.
+    private sealed class Fsr3Fields
+    {
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> BeforeAlpha;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> AfterAlpha;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> ReactiveMask;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> DilatedReactiveMasks;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> DilatedMotion0;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> DilatedMotion1;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> DilatedDepth;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> PreparedColor;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> LockStatus0;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> LockStatus1;
+        internal AccessTools.FieldRef<FSR3Wrapper, RenderTexture> Upscaled;
+        internal AccessTools.FieldRef<FSR3Wrapper, int[]> RenderSize;
+        internal AccessTools.FieldRef<FSR3Wrapper, int[]> DisplaySize;
+        internal AccessTools.FieldRef<FSR3Wrapper, float[]> JitterVec;
+        internal AccessTools.FieldRef<FSR3Wrapper, float> JitterPhaseCount;
+        internal AccessTools.FieldRef<FSR3Wrapper, bool> IsOddFrame;
+        internal AccessTools.FieldRef<FSR3Wrapper, int> FrameNum;
+
+        internal static Fsr3Fields Resolve() => new()
+        {
+            BeforeAlpha = Field<RenderTexture>("_beforeAlpha"),
+            AfterAlpha = Field<RenderTexture>("_afterAlpha"),
+            ReactiveMask = Field<RenderTexture>("_reactive_mask"),
+            DilatedReactiveMasks = Field<RenderTexture>("_dilated_reactive_masks"),
+            DilatedMotion0 = Field<RenderTexture>("_dilated_motion_vectors0"),
+            DilatedMotion1 = Field<RenderTexture>("_dilated_motion_vectors1"),
+            DilatedDepth = Field<RenderTexture>("_dilatedDepth"),
+            PreparedColor = Field<RenderTexture>("_prepared_input_color"),
+            LockStatus0 = Field<RenderTexture>("_lock_status0"),
+            LockStatus1 = Field<RenderTexture>("_lock_status1"),
+            Upscaled = Field<RenderTexture>("_upscaledBuf"),
+            RenderSize = Field<int[]>("renderSize"),
+            DisplaySize = Field<int[]>("displaySize"),
+            JitterVec = Field<float[]>("jitterVec"),
+            JitterPhaseCount = Field<float>("jitterPhaseCount"),
+            IsOddFrame = Field<bool>("isOddFrame"),
+            FrameNum = Field<int>("frameNum")
+        };
+
+        private static AccessTools.FieldRef<FSR3Wrapper, TField> Field<TField>(string name)
+        {
+            var field = AccessTools.DeclaredField(typeof(FSR3Wrapper), name);
+            if (field == null || field.IsStatic || field.FieldType != typeof(TField))
+            {
+                throw new MissingFieldException("FSR3Wrapper." + name + " (" + typeof(TField).Name + ") not found");
+            }
+
+            return AccessTools.FieldRefAccess<FSR3Wrapper, TField>(name);
         }
     }
 

@@ -1,67 +1,76 @@
 # Fuck These Optics
 
-Removes the first-person weapon and scope swim and jumps far from the map origin (float32 precision) with a native camera-relative viewmodel draw hook and local-frame pose math, and renders magnified scopes pixel-locked to the main pixel grid (SPT 4.1 mod, EFT 0.16.9.40743).
+An SPT 4.1 client mod (EFT 0.16.9.40743) that fixes two things about your first-person weapon and scopes:
 
-## Settings
+- **Weapon and scope swim far from the map centre.** The further you are from the middle of the map, the more your hands, gun and scope wobble, jitter and jump. That is float precision running out. This mod draws your first-person weapon relative to the camera and computes the weapon and aiming pose locally, so it stays steady anywhere on the map.
+- **Blurry, shimmering scope picture.** EFT renders the magnified scope view as its own little image and pastes it in after TAA/DLSS/FSR. With pixel-locked optics the scope picture is lined up with the screen's pixel grid and goes through the same TAA/DLSS/FSR as the rest of the game, so it is sharper and stops shimmering.
 
-The three features are on by default (since 0.3.0); a config file written by 0.2.x keeps its stored values. Debug settings are off. See `docs/design.md` for details.
-
-| Setting | Default | Effect |
-|---|---|---|
-| `1. Camera-relative viewmodel` / Camera-relative viewmodel (`CameraRelative / Enabled`) | on | Draws the local first-person hands and weapon with camera-relative matrices through a native hook on `UnityPlayer.dll`. Live; off removes the hook. |
-| Camera-relative viewmodel flags (`CameraRelative / Flags`, advanced) | 39 | Bit mask of what the hook changes: 1 G-buffer, 2 forward, 4 camera position, 8 reflection probes, 16 lights, 32 motion vectors (TAA/DLSS see camera-relative motion for the hands and weapon). Range 0 to 63. A config written before the motion-vector bit existed keeps its stored 7: add 32 to turn it on. |
-| `2. Precise pose math` / Precise pose math (`PrecisePose / Enabled`) | on | Computes the weapon root pose and the ADS camera target in a local frame instead of through float world positions. Live. |
-| `3. Pixel-locked optics` / Pixel-locked optic rendering (`OpticLock / Enabled`) | on | Renders ordinary magnified scopes pixel-locked to the main pixel grid through the main TAA/DLSS/FSR. Live. |
-| Edge inset (`OpticLock / EdgeInset`, advanced) | 2 | Pulls the dark eyepiece edge inward, in px (0 to 8); 0 is the native edge. Live. |
-| PerformanceScope conflict (`OpticLock / PerformanceScopeWarning`) | - | Shown only while [PerformanceScope](https://github.com/PJ-568/spt-performance-scope) is installed: that mod forces its own scope render resolution, which breaks pixel-locked optics (offset or sky-coloured scope picture). Remove it or turn pixel-locked optics off. |
-| `9. Debug` (advanced) | off | Debug logging (+ hotkey), render probe (`Debug / ProbeRender`), Write report button and hotkey. Hotkeys are unbound by default. |
-| `9. Debug` (advanced) | off | Pixel-locked optic debug view (`Debug / OpticLockView`: Off, Tint, Motion). Temporal capture (`Debug / TemporalCapture` button, `Debug / TemporalCaptureKey` hotkey, unbound by default), mode (`Debug / TemporalCaptureMode`: Full or PoseOnly), frames (`Debug / TemporalCaptureFrames` 2..16, default 4; `Debug / TemporalCapturePoseFrames` 30..2000, default 600). |
-
-## Fika
-
-Client-local: each client fixes its own viewmodel. On a Fika headless client (`com.fika.headless`) no feature starts (there is no first-person viewmodel) and one line is logged. Works together with SPT-FuckThesePhysics' viewmodel interpolation; neither mod depends on the other.
-
-## Compatibility
-
-- Stance-Overhaul (Realism) / Fontaine's FOV Fix: supported since 0.3.5. Earlier versions handed Stance-Overhaul positions it misreads, which could throw the camera or the gun off while aiming or firing. With Stance-Overhaul's "Alternative Aiming System" on, that mod moves the weapon from float world positions itself, so small scope jumps far from the map origin can partly return.
-- PerformanceScope: breaks pixel-locked optics, see the settings table.
-- WeaponCamoAndStickers (7Bpencil.WeaponCamoAndStickers 1.19.0): supported since 0.4.0. Far from the map origin its camo and stickers on your own first-person weapon (and in the scope view) used to jitter against the weapon; they are now drawn camera-relative like the weapon itself. Nothing to configure. Decals on other players, dropped items and preview windows are unchanged.
-- Optic camera guard (0.4.1, always on, nothing to configure): if EFT's optic camera is left active without an enabled scope sight (it was seen rendering in hip view from raid start until the first aim in and out), it is switched off after three frames, the same way the game does when a sight is disabled. Scopes that legitimately render while not aiming (thermal, camera sights) are left alone.
-
-## Data locations
-
-- Shipped files: `BepInEx/plugins/FuckTheseOptics/` (`FuckTheseOptics.dll`, `FuckTheseOpticsNative.dll`, `fucktheseoptics_opticlock`, `LICENSE`; never written to at runtime).
-- Settings: `BepInEx/config/com.rootdarkarchon.fucktheseoptics.cfg`.
-- Mutable data: `BepInEx/config/FuckTheseOptics/<kind>/`, created on first use and never pruned. Reports (`Debug / WriteReport` button or `Debug / ReportKey`) go to `BepInEx/config/FuckTheseOptics/reports/`.
-- Temporal captures (`Debug / TemporalCapture` button or hotkey) go to `BepInEx/config/FuckTheseOptics/captures/<yyyyMMdd-HHmmss>-temporal[-pose]/`. `Full` mode writes frame textures (about 150 to 200 MB per frame at 2560x1440) and can stutter; `PoseOnly` writes only `capture.json`.
-
-## Build
-
-The SPT install is read from the `TARKOV_SPT_INSTALL` environment variable; override it with `-p:SptInstallPath=...` (dotnet) or `-SptInstallPath` (Build.ps1). `dotnet build` builds the managed plugin only; the native library is built by `scripts/Build.ps1` (MSVC x64 through `vswhere`, Visual Studio or Build Tools with the C++ x64 toolset).
-
-```powershell
-dotnet build FuckTheseOptics.slnx -c Release
-```
-
-The shader bundle `assets/fucktheseoptics_opticlock` is built by `scripts/Build-Assets.ps1` with Unity 2022.3.43f1 (batch mode, Direct3D 11). It writes `assets/fucktheseoptics_opticlock.receipt.json`. Run it only after `unity/OpticLock/OpticLock.shader` changes; the bundle is committed, and `scripts/Build.ps1` fails if it is missing.
-
-## Package
-
-Builds, stages the payload, zips it to `artifacts/release/` and writes a `.receipt.json` next to the zip. Nothing is installed.
-
-```powershell
-.\scripts\Build.ps1
-```
+All three features are on by default and need no setup.
 
 ## Install
 
-Refuses while EscapeFromTarkov (or the SPT server from the same install) is running. Files are plainly overwritten (nothing is deleted or backed up). Server mods ship `config.defaults.json`; the mod creates `config.json` from it on first start, so your edits in `config.json` survive updates, and settings missing from it use the defaults. The install receipt goes to `artifacts/install-receipt.json`.
+Extract the release zip into your SPT folder (the one containing `EscapeFromTarkov.exe`). It only adds `BepInEx/plugins/FuckTheseOptics/`. Client only; nothing to install on the server.
+
+To uninstall, delete `BepInEx/plugins/FuckTheseOptics/`.
+
+## Settings
+
+Open the BepInEx configuration manager (F12 by default). Every setting applies live, no restart needed. Settings marked *advanced* only show with "Advanced settings" ticked.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `1. Camera-relative viewmodel` / Camera-relative viewmodel | on | Draws your hands and weapon relative to the camera, which removes the swim and jitter far from the map centre. |
+| Camera-relative viewmodel flags (*advanced*) | 39 | Fine control over what the above changes. Leave it alone unless asked. Bit 32 makes TAA/DLSS see the correct motion of your hands and weapon (less smearing). |
+| `2. Precise pose math` / Precise pose math | on | Computes the weapon position and the aim-down-sights camera without precision loss, which removes the small scope jumps while aiming. |
+| `3. Pixel-locked optics` / Pixel-locked optic rendering | on | Renders ordinary magnified scopes lined up with the screen's pixels and through TAA/DLSS/FSR. Night-vision and thermal scopes keep the game's own rendering. |
+| Edge inset (*advanced*) | 2 | Pulls the dark edge of the eyepiece inward by this many pixels (0 to 8). 0 is the game's own edge. |
+| PerformanceScope conflict | - | Only shows up while PerformanceScope is installed. See Compatibility. |
+| `9. Debug` (*advanced*) | off | Logging, reports and captures for bug reports. Leave off unless I ask you for one. |
+
+### Updating from an older version
+
+BepInEx keeps your existing config file, so a changed default only reaches new installs:
+
+- Coming from 0.2.x: the features may still be off in your config. Turn them on in the config manager.
+- Camera-relative viewmodel flags set to `7`: your config predates the motion-vector fix. Set it to `39` to get it.
+
+## Compatibility
+
+- **PerformanceScope**: not compatible with pixel-locked optics. It forces its own scope resolution even when its option is set to the game default, which leaves the scope picture offset or full of sky. Remove PerformanceScope or turn pixel-locked optics off.
+- **Realism (Stance-Overhaul) / Fontaine's FOV Fix**: supported. With Realism's "Alternative Aiming System" on, Realism moves the weapon itself, so small scope jumps far from the map centre can partly come back.
+- **WeaponCamoAndStickers** (1.19.0): supported. Camo and stickers on your own weapon (and in the scope view) stay steady with the weapon instead of jittering. Nothing to configure.
+- **SPT-FuckThesePhysics**: works together with its viewmodel smoothing. Neither mod needs the other.
+- **TAA, DLSS, FSR 2/3**: all work with pixel-locked optics.
+
+The mod also fixes a vanilla issue where the scope camera keeps rendering in hip fire from raid start until you first aim, costing performance for nothing. Thermal and camera sights that should render while not aiming are left alone.
+
+## Fika
+
+Works with Fika. Everything is client-local: each player's mod only affects their own first-person view. On a Fika headless client nothing starts (there is no first-person view there), so there is no need to install it on the headless.
+
+## Reporting a bug
+
+Include your `BepInEx/LogOutput.log` and say which scope and map. If I ask for more, turn on `9. Debug` / Debug logging, reproduce, and use the `Write report` button in the config manager. Reports go to `BepInEx/config/FuckTheseOptics/reports/`.
+
+## Files
+
+- Shipped: `BepInEx/plugins/FuckTheseOptics/` (`FuckTheseOptics.dll`, `FuckTheseOpticsNative.dll`, `fucktheseoptics_opticlock`, `LICENSE`).
+- Settings: `BepInEx/config/com.rootdarkarchon.fucktheseoptics.cfg`.
+- Debug output (only when you use the debug tools): `BepInEx/config/FuckTheseOptics/reports/` and `BepInEx/config/FuckTheseOptics/captures/`. Temporal captures in `Full` mode write about 150 to 200 MB per frame at 2560x1440; `PoseOnly` writes a small JSON file.
+
+## Building from source
+
+Technical details are in `docs/design.md` and `docs/research/`.
+
+The SPT install is read from the `TARKOV_SPT_INSTALL` environment variable; override it with `-p:SptInstallPath=...` (dotnet) or `-SptInstallPath` (Build.ps1).
 
 ```powershell
-.\scripts\Build.ps1 -Install
-# or an explicit install:
-.\scripts\Build.ps1 -Install -SptInstallPath $env:TARKOV_SPT_INSTALL
+dotnet build FuckTheseOptics.slnx -c Release   # managed plugin only
+.\scripts\Build.ps1                            # managed + native DLL, release zip in artifacts/release/
+.\scripts\Build.ps1 -Install                   # also installs into the SPT folder (refuses while EFT runs)
 ```
+
+`scripts/Build.ps1` builds the native library with MSVC x64 (Visual Studio or Build Tools with the C++ x64 toolset, found through `vswhere`). The shader bundle `assets/fucktheseoptics_opticlock` is committed; rebuild it with `scripts/Build-Assets.ps1` (Unity 2022.3.43f1) only after `unity/OpticLock/OpticLock.shader` changes.
 
 ## License
 

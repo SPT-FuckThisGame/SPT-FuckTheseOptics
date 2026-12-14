@@ -128,8 +128,11 @@ Shader "Hidden/FuckTheseOptics/OpticLock"
         // stencil bit 0. Replaces the native lens image (pass 2) inside that stencil with the raw pixel-locked optic RT, so
         // TAA/DLSS see the image without the lens' soft edge. The lens mesh is rasterised with the main camera's own (jittered)
         // matrices and the native vertex transform, so its coverage matches the native stencil and window passes exactly.
-        // The image fades to black over the last _FtoOpticEdge.x internal pixels before the stencil boundary, so the upscaler
-        // never sees bright scope content next to the dark housing. The boundary is measured on the GPU: every pixel that survives
+        // The image fades to black over _FtoOpticEdge.x internal pixels and is black over the last _FtoOpticEdge.z internal pixels
+        // before the stencil boundary, so the upscaler never sees bright scope content next to the dark housing: its reconstruction
+        // of the first output pixel outside the (unjittered, output-resolution) EdgeMask stencil reaches about one internal pixel into
+        // the disc, and the boundary is a per-sector maximum from last frame's jittered raster (sampling noise up to ~1 px).
+        // The boundary is measured on the GPU: every pixel that survives
         // the stencil test records its radius |c - 0.5| with InterlockedMax into one of EDGE_SECTORS angular sectors (u1); the next frame
         // reads that radius back (_FtoEdgeRead, a copy of the finished measurement) as the boundary of its own sector.
         Pass
@@ -149,7 +152,7 @@ Shader "Hidden/FuckTheseOptics/OpticLock"
             #define EDGE_SECTORS 256
             StructuredBuffer<uint> _FtoEdgeRead;
             RWStructuredBuffer<uint> _FtoEdgeWrite : register(u1);
-            float4 _FtoOpticEdge; // x = fade width (internal px; 0 = no readable measurement: no fade), y = measurement ring (px)
+            float4 _FtoOpticEdge; // x = fade width (internal px; 0 = no readable measurement: no fade), y = measurement ring (px), z = black margin (px)
 
             // The pixel shader writes a UAV: without this the stencil test would run after the shader and pixels outside the
             // lens stencil would record their radius too.
@@ -202,7 +205,7 @@ Shader "Hidden/FuckTheseOptics/OpticLock"
                 // The raw optic image, no MaskScope: the soft dark edge is applied after the upscaler (EdgeMask). Texels outside the RT
                 // repeat its border; they are masked to black after the upscale. The fade above is only the last few internal pixels.
                 float3 rgb = _FtoOpticTex.Load(int3(clamp(t, 0, n - 1), 0)).rgb;
-                if (known) rgb *= saturate((rb - r) / (_FtoOpticEdge.x * cPerPixel));
+                if (known) rgb *= saturate((rb - r - _FtoOpticEdge.z * cPerPixel) / (_FtoOpticEdge.x * cPerPixel));
                 if (view > 0.5)
                 {
                     if (inside) rgb += float3(0.0, 0.15, 0.3);

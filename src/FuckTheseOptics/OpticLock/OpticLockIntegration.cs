@@ -30,10 +30,13 @@ internal sealed class OpticLockIntegration : IDisposable
     // Frames a discontinuity is held: the render thread lags the main thread by up to a frame.
     private const int ResetHold = 2;
 
-    // Stencil-boundary measurement (shader pass Composite): angular sectors, the fade width before the boundary and the ring
-    // (both internal pixels) around last frame's boundary in which pixels still record their radius.
+    // Stencil-boundary measurement (shader pass Composite): angular sectors, the fade width, the black margin between the fade and
+    // the boundary, and the ring around last frame's boundary in which pixels still record their radius (all internal pixels).
+    // The margin keeps the upscaler from reconstructing faded scope content into the first output pixel outside the EdgeMask
+    // stencil (the bright 1 px rim of design.md section 10, item 13).
     private const int EdgeSectors = 256;
     private const float EdgeFadePixels = 4f;
+    private const float EdgeMarginPixels = 2f;
     private const float EdgeRingPixels = 8f;
     private const string EdgeReadName = "_FtoEdgeRead";
 
@@ -1367,7 +1370,8 @@ internal sealed class OpticLockIntegration : IDisposable
         _edgeFrame = frame;
     }
 
-    private void PublishEdge() => _material.SetVector(EdgeId, new Vector4(_edgeReadable ? EdgeFadePixels : 0f, EdgeRingPixels, 0f, 0f));
+    private void PublishEdge() =>
+        _material.SetVector(EdgeId, new Vector4(_edgeReadable ? EdgeFadePixels : 0f, EdgeRingPixels, EdgeMarginPixels, 0f));
 
     private void CreateEdgeBuffers()
     {
